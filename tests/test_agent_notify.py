@@ -1,4 +1,4 @@
-"""Agent Notify v0.1.0 的单元测试与协议集成测试。
+"""Agent Notify v0.2.0 的单元测试与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -15,6 +15,8 @@ import smtplib
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from email import policy
 from email.parser import BytesParser
@@ -68,6 +70,12 @@ class TemporaryProjectMixin(unittest.TestCase):
         self.addCleanup(self._temporary.cleanup)
         self.tmp = Path(self._temporary.name)
         self.config_path = self.tmp / "config.json"
+        self.data_dir = self.tmp / "data"
+        self._data_env = mock.patch.dict(
+            os.environ, {an.DATA_DIR_ENV: str(self.data_dir)}
+        )
+        self._data_env.start()
+        self.addCleanup(self._data_env.stop)
 
     def write_config(
         self, data: object, path: Path | None = None
@@ -82,13 +90,22 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.1.0")
+        self.assertEqual(an.__version__, "0.2.0")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
         self.assertEqual(
             set(properties),
-            {"task", "status", "summary", "source", "details", "risk", "next"},
+            {
+                "task",
+                "status",
+                "summary",
+                "source",
+                "details",
+                "risk",
+                "next",
+                "project",
+            },
         )
         self.assertEqual(
             schema["inputSchema"]["required"], ["task", "status", "summary"]
@@ -99,6 +116,15 @@ class ParameterAndCompositionTests(unittest.TestCase):
         )
         self.assertFalse(schema["inputSchema"]["additionalProperties"])
         self.assertEqual(len(schema["inputSchema"]["required"]), 3)
+        self.assertEqual(
+            properties["project"]["pattern"], an.PROJECT_PATTERN.pattern
+        )
+        self.assertEqual(
+            an.WAIT_TOOL_DEFINITION["inputSchema"]["properties"]["project"][
+                "pattern"
+            ],
+            an.PROJECT_PATTERN.pattern,
+        )
 
     def test_every_required_field_missing_is_reported(self) -> None:
         with self.assertRaises(an.ValidationError) as caught:
@@ -945,7 +971,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.1.0"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.2.0"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -981,11 +1007,10 @@ class ProtocolTests(TemporaryProjectMixin):
                     {"jsonrpc": "2.0", "id": request_id, "result": {}},
                 )
 
-    def test_tools_list_exposes_only_notify(self) -> None:
+    def test_tools_list_exposes_notify_and_wait_instruction(self) -> None:
         response = an.handle_request(self.request("tools/list", {}))
         tools = response["result"]["tools"]
-        self.assertEqual(len(tools), 1)
-        self.assertEqual(tools[0]["name"], "notify")
+        self.assertEqual([tool["name"] for tool in tools], ["notify", "wait_instruction"])
         self.assertEqual(
             tools[0]["inputSchema"]["required"], ["task", "status", "summary"]
         )
@@ -1192,9 +1217,12 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.1.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.2.0")
         self.assertEqual(responses[1]["result"], {})
-        self.assertEqual([tool["name"] for tool in responses[2]["result"]["tools"]], ["notify"])
+        self.assertEqual(
+            [tool["name"] for tool in responses[2]["result"]["tools"]],
+            ["notify", "wait_instruction"],
+        )
         self.assertTrue(responses[3]["result"]["isError"])
         self.assertIn("缺少必填参数", responses[3]["result"]["content"][0]["text"])
         self.assertEqual(responses[4]["error"]["code"], -32601)
@@ -1253,6 +1281,798 @@ class StdioSubprocessTests(TemporaryProjectMixin):
         self.assertEqual(completed.returncode, 0)
         self.assertEqual(json.loads(completed.stdout)["result"], {})
         self.assertEqual(list(other.iterdir()), [])
+
+
+class DataDirectoryTests(TemporaryProjectMixin):
+    def test_environment_variable_absolute_path_has_highest_priority(self) -> None:
+        env_dir = self.tmp / "custom-data"
+        config_path = self.tmp / "cfg" / "config.json"
+        resolved = an.resolve_data_dir(
+            {an.DATA_DIR_ENV: str(env_dir)},
+            config_path=config_path,
+            config_data={"data_dir": "ignored"},
+        )
+        self.assertEqual(resolved, env_dir.resolve())
+
+    def test_config_data_dir_relative_to_config_directory(self) -> None:
+        config_dir = self.tmp / "cfg"
+        config_path = config_dir / "config.json"
+        resolved = an.resolve_data_dir(
+            {}, config_path=config_path, config_data={"data_dir": "../archive"}
+        )
+        self.assertEqual(resolved, (self.tmp / "archive").resolve())
+
+    def test_default_data_dir_is_under_home_not_cwd(self) -> None:
+        home = self.tmp / "home"
+        cwd = self.tmp / "cwd"
+        resolved = an.resolve_data_dir(
+            {}, config_data={}, cwd=cwd, home=home
+        )
+        self.assertEqual(resolved, (home / "agent-notify-data").resolve())
+        self.assertNotEqual(resolved, (cwd / "agent-notify-data").resolve())
+
+    def test_non_string_data_dir_is_config_error(self) -> None:
+        for value in (123, [], {}, True):
+            with self.subTest(value=value):
+                with self.assertRaises(an.ConfigError) as caught:
+                    an.resolve_data_dir({}, config_data={"data_dir": value})
+                self.assertIn("data_dir", str(caught.exception))
+
+    def test_config_file_data_dir_is_read_when_env_missing(self) -> None:
+        config_dir = self.tmp / "cfg"
+        config_dir.mkdir()
+        config_path = self.write_config(
+            {"data_dir": "relative-data"}, path=config_dir / "config.json"
+        )
+        resolved = an.resolve_data_dir({}, config_path=config_path)
+        self.assertEqual(resolved, (config_dir / "relative-data").resolve())
+
+    def test_wait_instruction_reads_data_dir_without_smtp_fields(self) -> None:
+        config_path = self.write_config({"data_dir": str(self.tmp / "configured")})
+        with mock.patch.dict(os.environ, {an.CONFIG_ENV: str(config_path)}):
+            os.environ.pop(an.DATA_DIR_ENV, None)
+            result = an.execute_wait_instruction(
+                {"project": "proj-1", "timeout_seconds": 0}
+            )
+        self.assertEqual(json.loads(result), {"status": "timeout"})
+        self.assertTrue((self.tmp / "configured" / "proj-1").is_dir())
+
+    def test_wait_instruction_reports_invalid_config_json(self) -> None:
+        config_path = self.tmp / "broken.json"
+        config_path.write_text("{broken", encoding="utf-8")
+        with mock.patch.dict(os.environ, {an.CONFIG_ENV: str(config_path)}):
+            os.environ.pop(an.DATA_DIR_ENV, None)
+            with self.assertRaises(an.ConfigError) as caught:
+                an.execute_wait_instruction(
+                    {"project": "proj-1", "timeout_seconds": 0}
+                )
+        self.assertIn("不是有效的 JSON", str(caught.exception))
+
+    def test_wait_instruction_environment_data_dir_overrides_config(self) -> None:
+        config_path = self.write_config({"data_dir": str(self.tmp / "ignored")})
+        with mock.patch.dict(os.environ, {an.CONFIG_ENV: str(config_path)}):
+            result = an.execute_wait_instruction(
+                {"project": "proj-1", "timeout_seconds": 0}
+            )
+        self.assertEqual(json.loads(result), {"status": "timeout"})
+        self.assertTrue((self.data_dir / "proj-1").is_dir())
+        self.assertFalse((self.tmp / "ignored").exists())
+
+    def test_wait_instruction_missing_config_uses_default_data_dir(self) -> None:
+        home = self.tmp / "home"
+        with mock.patch.dict(
+            os.environ, {an.CONFIG_ENV: str(self.tmp / "missing.json")}
+        ), mock.patch.object(Path, "home", return_value=home):
+            os.environ.pop(an.DATA_DIR_ENV, None)
+            result = an.execute_wait_instruction(
+                {"project": "proj-1", "timeout_seconds": 0}
+            )
+        self.assertEqual(json.loads(result), {"status": "timeout"})
+        self.assertTrue((home / "agent-notify-data" / "proj-1").is_dir())
+
+
+class ProjectParameterTests(unittest.TestCase):
+    def test_valid_project_names(self) -> None:
+        for value in ("0", "a", "my-project", "agent_1", "a" * 64):
+            with self.subTest(value=value):
+                notification = an.prepare_notification(
+                    valid_arguments(project=value)
+                )
+                self.assertEqual(notification.project, value)
+
+    def test_invalid_project_names_are_rejected(self) -> None:
+        for value in (
+            "",
+            " ",
+            " bad",
+            "bad ",
+            "bad name",
+            "bad/name",
+            "bad\\name",
+            "bad\nname",
+            "..",
+            "../x",
+            "-bad",
+            "bad-",
+            "a" * 65,
+            123,
+            True,
+            [],
+        ):
+            with self.subTest(value=value):
+                with self.assertRaises(an.ValidationError) as caught:
+                    an.prepare_notification(valid_arguments(project=value))
+                self.assertIn("project", str(caught.exception))
+
+    def test_null_project_is_treated_as_omitted(self) -> None:
+        notification = an.prepare_notification(valid_arguments(project=None))
+        self.assertIsNone(notification.project)
+
+
+class RateLimitAndArchiveTests(TemporaryProjectMixin, FakeSMTPMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+        self.project = "proj-1"
+
+    def test_project_notify_writes_archive_fields_and_notification_id(self) -> None:
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            text = an.execute_notify(
+                valid_arguments(
+                    project=self.project,
+                    source="my-project / my-agent",
+                    details="测试结果 88/88",
+                    risk="有未完成项",
+                    next="继续处理",
+                ),
+                config_path=self.config_path,
+                sent_at=FIXED_TIME,
+            )
+        self.assertIn("发送成功", text)
+        self.assertIn("通知编号：", text)
+        log_path = self.data_dir / self.project / "log.md"
+        self.assertTrue(log_path.is_file())
+        content = log_path.read_text(encoding="utf-8")
+        for expected in (
+            "通知编号：",
+            "任务：通知插件测试",
+            "状态：done",
+            "摘要：完成了任务",
+            "来源：my-project / my-agent",
+            "详情：测试结果 88/88",
+            "风险：有未完成项",
+            "下一步建议：继续处理",
+        ):
+            self.assertIn(expected, content)
+        state = json.loads(
+            (self.data_dir / self.project / "state.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(len(state["rate_limits"]), 1)
+        notification_id = next(iter(state["rate_limits"].values()))["notification_id"]
+        self.assertIn(notification_id, text)
+        self.assertIn(notification_id, content)
+        self.assertNotIn(SECRET_PASSWORD, content)
+        self.assertNotIn(SECRET_USERNAME, content)
+
+    def test_notify_without_project_keeps_legacy_behavior(self) -> None:
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            text = an.execute_notify(
+                valid_arguments(),
+                config_path=self.config_path,
+                sent_at=FIXED_TIME,
+            )
+        self.assertIn("发送成功", text)
+        self.assertFalse((self.data_dir / "log.md").exists())
+        self.assertTrue((self.data_dir / "state.json").is_file())
+        self.assertFalse((self.data_dir / self.project).exists())
+        self.assertEqual(smtp.send_message.call_count, 1)
+
+    def test_same_task_and_status_is_rate_limited_for_five_minutes(self) -> None:
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            an.execute_notify(
+                valid_arguments(project=self.project),
+                config_path=self.config_path,
+                sent_at=FIXED_TIME,
+            )
+            with self.assertRaises(an.ToolError) as caught:
+                an.execute_notify(
+                    valid_arguments(project=self.project),
+                    config_path=self.config_path,
+                    sent_at=FIXED_TIME + dt.timedelta(seconds=10),
+                )
+        self.assertIn("限流", str(caught.exception))
+        self.assertEqual(smtp.send_message.call_count, 1)
+        content = (self.data_dir / self.project / "log.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(content.count("通知编号："), 1)
+
+    def test_different_task_or_status_is_not_rate_limited(self) -> None:
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            for task, status in (
+                ("任务A", "done"),
+                ("任务A", "failed"),
+                ("任务B", "done"),
+            ):
+                an.execute_notify(
+                    valid_arguments(project=self.project, task=task, status=status),
+                    config_path=self.config_path,
+                    sent_at=FIXED_TIME,
+                )
+        self.assertEqual(smtp.send_message.call_count, 3)
+
+    def test_smtp_failure_does_not_consume_rate_limit_and_retry_is_allowed(self) -> None:
+        smtp = self.make_smtp_mock()
+        smtp.send_message.side_effect = [
+            TimeoutError(f"timed out using {SECRET_PASSWORD}"),
+            None,
+        ]
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            with self.assertRaises(an.ToolError) as caught:
+                an.execute_notify(
+                    valid_arguments(project=self.project),
+                    config_path=self.config_path,
+                    sent_at=FIXED_TIME,
+                )
+            self.assertIn("发送失败", str(caught.exception))
+            text = an.execute_notify(
+                valid_arguments(project=self.project),
+                config_path=self.config_path,
+                sent_at=FIXED_TIME + dt.timedelta(seconds=10),
+            )
+        self.assertIn("发送成功", text)
+        self.assertEqual(smtp.send_message.call_count, 2)
+        content = (self.data_dir / self.project / "log.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("通知结果", content)
+        self.assertIn("结果：发送失败", content)
+        self.assertIn("原因：TimeoutError", content)
+        self.assertNotIn(SECRET_PASSWORD, content)
+        state = json.loads(
+            (self.data_dir / self.project / "state.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(len(state["rate_limits"]), 1)
+
+    def test_config_data_dir_is_used_when_environment_is_blank(self) -> None:
+        self.write_config({**base_config(), "data_dir": "archive"})
+        smtp = self.make_smtp_mock()
+        with mock.patch.dict(os.environ, {an.DATA_DIR_ENV: ""}):
+            with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+                an.execute_notify(
+                    valid_arguments(project=self.project),
+                    config_path=self.config_path,
+                    sent_at=FIXED_TIME,
+                )
+        self.assertTrue((self.tmp / "archive" / self.project / "log.md").is_file())
+        self.assertTrue((self.tmp / "archive" / self.project / "state.json").is_file())
+
+    def test_corrupt_state_stops_notify_before_smtp_and_is_preserved(self) -> None:
+        project_dir = self.data_dir / self.project
+        project_dir.mkdir(parents=True)
+        state_path = project_dir / "state.json"
+        state_path.write_text("{broken", encoding="utf-8")
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            with self.assertRaises(an.ToolError) as caught:
+                an.execute_notify(
+                    valid_arguments(project=self.project),
+                    config_path=self.config_path,
+                    sent_at=FIXED_TIME,
+                )
+        self.assertIn("状态文件损坏", str(caught.exception))
+        self.assertEqual(smtp.send_message.call_count, 0)
+        self.assertEqual(state_path.read_text(encoding="utf-8"), "{broken")
+
+    def test_archive_write_failure_stops_notify_before_smtp(self) -> None:
+        project_dir = self.data_dir / self.project
+        project_dir.mkdir(parents=True)
+        (project_dir / "log.md").mkdir()
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            with self.assertRaises(an.ToolError) as caught:
+                an.execute_notify(
+                    valid_arguments(project=self.project),
+                    config_path=self.config_path,
+                    sent_at=FIXED_TIME,
+                )
+        self.assertIn("无法写入项目日志", str(caught.exception))
+        self.assertEqual(smtp.send_message.call_count, 0)
+
+
+class WaitInstructionTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.project = "proj-1"
+        self.project_dir = self.data_dir / self.project
+        self.project_dir.mkdir(parents=True)
+        self.instructions = self.project_dir / "instructions.jsonl"
+
+    def instruction(
+        self, ident: str = "i-1", kind: str = "instruction", text: str = "请继续", **extra: object
+    ) -> dict[str, object]:
+        data: dict[str, object] = {
+            "id": ident,
+            "type": kind,
+            "text": text,
+            "ts": FIXED_TIME.isoformat(),
+        }
+        data.update(extra)
+        return data
+
+    def append_raw(self, data: bytes) -> None:
+        with self.instructions.open("ab") as handle:
+            handle.write(data)
+
+    def append_instruction(self, item: object) -> None:
+        self.append_raw(
+            (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+        )
+
+    def wait(self, **overrides: object) -> str | None:
+        arguments: dict[str, object] = {
+            "project": self.project,
+            "timeout_seconds": 0,
+        }
+        arguments.update(overrides)
+        now = arguments.pop("now", FIXED_TIME)
+        data_dir = arguments.pop("data_dir", self.data_dir)
+        return an.execute_wait_instruction(
+            arguments, data_dir=data_dir, now=now
+        )
+
+    def read_state(self) -> dict[str, object]:
+        return json.loads(
+            (self.project_dir / "state.json").read_text(encoding="utf-8")
+        )
+
+    def wait_until_active(self, project: str | None = None) -> None:
+        target = project or self.project
+        key = f"{os.path.normcase(str(self.data_dir.resolve()))}|{target}"
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline:
+            if key in an._active_waiters:
+                return
+            time.sleep(0.01)
+        self.fail("等待者未在预期时间内启动")
+
+    def start_wait(
+        self,
+        project: str | None = None,
+        timeout_seconds: int = 5,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[threading.Thread, dict[str, object]]:
+        if cancel_event is None:
+            cancel_event = threading.Event()
+        holder: dict[str, object] = {}
+
+        def target() -> None:
+            try:
+                holder["result"] = an.execute_wait_instruction(
+                    {
+                        "project": project or self.project,
+                        "timeout_seconds": timeout_seconds,
+                    },
+                    cancel_event=cancel_event,
+                    data_dir=self.data_dir,
+                    now=FIXED_TIME,
+                )
+            except BaseException as exc:  # 测试线程记录异常供断言
+                holder["error"] = exc
+
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        return thread, holder
+
+    def test_partial_line_is_not_consumed_until_newline(self) -> None:
+        line = (json.dumps(self.instruction(), ensure_ascii=False) + "\n").encode(
+            "utf-8"
+        )
+        self.append_raw(line[:12])
+        first = self.wait()
+        self.assertEqual(json.loads(first)["status"], "timeout")
+        self.assertFalse((self.project_dir / "log.md").exists())
+        self.append_raw(line[12:])
+        second = self.wait()
+        payload = json.loads(second)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["id"], "i-1")
+        self.assertEqual(payload["type"], "instruction")
+        self.assertEqual(payload["text"], "请继续")
+
+    def test_incremental_offset_ack_and_no_duplicate_delivery(self) -> None:
+        self.append_instruction(self.instruction("i-1"))
+        first = json.loads(self.wait())
+        self.assertEqual(first["id"], "i-1")
+        self.append_instruction(self.instruction("i-2", text="第二条"))
+        second = json.loads(self.wait(ack_id="i-1"))
+        self.assertEqual(second["id"], "i-2")
+        self.assertEqual(self.wait(ack_id="i-2"), '{"status":"timeout"}')
+        third = json.loads(self.wait(ack_id="i-2"))
+        self.assertEqual(third["status"], "timeout")
+        self.append_instruction(self.instruction("i-3", text="第三条"))
+        fourth = json.loads(self.wait())
+        self.assertEqual(fourth["id"], "i-3")
+        state = self.read_state()
+        self.assertIn("i-1", state["consumed_ids"])
+        self.assertIn("i-2", state["consumed_ids"])
+        self.assertEqual(state["pending"]["id"], "i-3")
+        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        self.assertEqual(content.count("指令送达"), 3)
+        self.assertIn("指令确认", content)
+
+    def test_bad_lines_are_warned_and_skipped(self) -> None:
+        self.append_raw(b"\xff\n{bad\n")
+        self.append_instruction({"type": "instruction", "text": "缺 id", "ts": FIXED_TIME.isoformat()})
+        self.append_instruction(self.instruction("i-1", text="好行"))
+        payload = json.loads(self.wait())
+        self.assertEqual(payload["id"], "i-1")
+        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        self.assertIn("UTF-8", content)
+        self.assertIn("不是有效 JSON", content)
+        self.assertIn("id 必须是非空字符串", content)
+        self.assertEqual(self.read_state()["pending"]["id"], "i-1")
+
+    def test_duplicate_id_is_ignored(self) -> None:
+        self.append_instruction(self.instruction("i-1", text="第一次"))
+        self.assertEqual(json.loads(self.wait())["id"], "i-1")
+        self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
+        self.append_instruction(self.instruction("i-1", text="重复"))
+        self.assertEqual(self.wait(), '{"status":"timeout"}')
+        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        self.assertIn("重复指令 id：i-1", content)
+        self.assertNotIn("指令送达\n- 指令 ID：i-1\n- 类型：instruction\n- 正文：重复", content)
+
+    def test_expired_instruction_is_skipped(self) -> None:
+        old = FIXED_TIME - dt.timedelta(hours=2)
+        self.append_instruction(
+            self.instruction(
+                "i-1",
+                ts=old.isoformat(),
+                expires_at=(FIXED_TIME - dt.timedelta(hours=1)).isoformat(),
+            )
+        )
+        self.assertEqual(self.wait(), '{"status":"timeout"}')
+        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        self.assertIn("指令已过期：i-1", content)
+        self.assertIsNone(self.read_state()["pending"])
+
+    def test_wait_user_and_stop_are_consumed_immediately_with_idempotent_ack(self) -> None:
+        for kind in ("wait_user", "stop"):
+            with self.subTest(kind=kind):
+                ident = f"{kind}-1"
+                self.append_instruction(self.instruction(ident, kind=kind, text=f"{kind} 指令"))
+                payload = json.loads(self.wait())
+                self.assertEqual(payload["status"], "ok")
+                self.assertEqual(payload["id"], ident)
+                self.assertEqual(payload["type"], kind)
+                self.assertEqual(self.wait(ack_id=ident), '{"status":"timeout"}')
+                self.assertEqual(self.wait(ack_id=ident), '{"status":"timeout"}')
+                state = self.read_state()
+                self.assertIn(ident, state["consumed_ids"])
+                self.assertIsNone(state["pending"])
+        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        self.assertIn("ack：wait_user-1（幂等）", content)
+        self.assertIn("ack：stop-1（幂等）", content)
+
+    def test_pending_expires_then_ack_is_idempotent(self) -> None:
+        self.append_instruction(self.instruction("i-1", text="待确认"))
+        self.assertEqual(json.loads(self.wait())["id"], "i-1")
+        later = FIXED_TIME + dt.timedelta(hours=25)
+        self.assertEqual(self.wait(now=later), '{"status":"timeout"}')
+        state = self.read_state()
+        self.assertIsNone(state["pending"])
+        self.assertIn("i-1", state["consumed_ids"])
+        self.assertEqual(self.wait(now=later, ack_id="i-1"), '{"status":"timeout"}')
+        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        self.assertIn("待确认指令已过期，已丢弃：i-1", content)
+        self.assertIn("ack：i-1（幂等）", content)
+
+    def test_ack_mismatch_does_not_modify_pending(self) -> None:
+        self.append_instruction(self.instruction("i-1"))
+        self.assertEqual(json.loads(self.wait())["id"], "i-1")
+        with self.assertRaises(an.ToolError) as caught:
+            self.wait(ack_id="i-other")
+        self.assertIn("不匹配", str(caught.exception))
+        self.assertEqual(self.read_state()["pending"]["id"], "i-1")
+
+    def test_timeout_zero_returns_immediately(self) -> None:
+        started = time.monotonic()
+        result = self.wait()
+        elapsed = time.monotonic() - started
+        self.assertEqual(result, '{"status":"timeout"}')
+        self.assertLess(elapsed, 1.0)
+
+    def test_timeout_clamp_validation_and_result_marker(self) -> None:
+        project, timeout, clamped, ack_id = an._validate_wait_arguments(
+            {"project": "p", "timeout_seconds": 700}
+        )
+        self.assertEqual(project, "p")
+        self.assertEqual(timeout, 600)
+        self.assertTrue(clamped)
+        self.assertIsNone(ack_id)
+        payload = json.loads(an._timeout_result_text(True))
+        self.assertEqual(
+            payload, {"status": "timeout", "clamped": True, "timeout_seconds": 600}
+        )
+        for bad in (-1, 1.5, "10", True, False, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(an.ValidationError):
+                    an._validate_wait_arguments(
+                        {"project": "p", "timeout_seconds": bad}
+                    )
+
+    def test_cancel_during_wait_returns_none_without_archive(self) -> None:
+        cancel = threading.Event()
+        thread, holder = self.start_wait(timeout_seconds=5, cancel_event=cancel)
+        self.wait_until_active()
+        started = time.monotonic()
+        cancel.set()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.assertIsNone(holder.get("result"))
+        self.assertNotIn("error", holder)
+        self.assertFalse((self.project_dir / "log.md").exists())
+
+    def test_pre_set_cancel_returns_none_without_creating_archive(self) -> None:
+        cancel = threading.Event()
+        cancel.set()
+        result = an.execute_wait_instruction(
+            {"project": self.project, "timeout_seconds": 5},
+            cancel_event=cancel,
+            data_dir=self.data_dir,
+            now=FIXED_TIME,
+        )
+        self.assertIsNone(result)
+        self.assertFalse((self.project_dir / "log.md").exists())
+
+    def test_two_waiters_for_same_project_are_rejected(self) -> None:
+        cancel = threading.Event()
+        thread, holder = self.start_wait(timeout_seconds=5, cancel_event=cancel)
+        self.wait_until_active()
+        with self.assertRaises(an.ToolError) as caught:
+            self.wait(timeout_seconds=0)
+        self.assertIn("同一项目已有等待者", str(caught.exception))
+        cancel.set()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(holder.get("result"))
+
+    def test_different_projects_wait_independently(self) -> None:
+        cancel = threading.Event()
+        thread, holder = self.start_wait(timeout_seconds=5, cancel_event=cancel)
+        self.wait_until_active()
+        started = time.monotonic()
+        result = self.wait(project="proj-2", timeout_seconds=0)
+        self.assertEqual(result, '{"status":"timeout"}')
+        self.assertLess(time.monotonic() - started, 0.8)
+        cancel.set()
+        thread.join(2)
+        self.assertFalse(thread.is_alive())
+        self.assertIsNone(holder.get("result"))
+        self.assertTrue((self.data_dir / "proj-2").is_dir())
+
+    def test_state_lock_timeout_is_reported_as_tool_error(self) -> None:
+        lock = an.FileLock(self.project_dir / ".state.lock", timeout=0)
+        lock.acquire()
+        try:
+            with mock.patch.object(an, "STATE_LOCK_TIMEOUT_SECONDS", 0.15):
+                with self.assertRaises(an.ToolError) as caught:
+                    an._acquire_state_lock(self.data_dir, self.project)
+        finally:
+            lock.release()
+        self.assertIn("被占用", str(caught.exception))
+        self.assertIn("等待锁超时", str(caught.exception))
+
+    def test_cross_process_file_lock_timeout_is_reported(self) -> None:
+        lock_path = self.project_dir / ".state.lock"
+        code = (
+            "import sys,time;"
+            f"sys.path.insert(0, {str(PROJECT_ROOT)!r});"
+            "import agent_notify as an;"
+            f"lock=an.FileLock({str(lock_path)!r}, timeout=2);"
+            "lock.acquire();"
+            "print('LOCKED', flush=True);"
+            "time.sleep(10);"
+            "lock.release()"
+        )
+        process = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        )
+        try:
+            self.assertIsNotNone(process.stdout)
+            line = process.stdout.readline().strip()
+            self.assertEqual(line, "LOCKED")
+            with mock.patch.object(an, "STATE_LOCK_TIMEOUT_SECONDS", 0.2):
+                with self.assertRaises(an.ToolError) as caught:
+                    an._acquire_state_lock(self.data_dir, self.project)
+            self.assertIn("被占用", str(caught.exception))
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+            if process.stdout is not None:
+                process.stdout.close()
+            if process.stderr is not None:
+                process.stderr.close()
+
+    def test_corrupt_state_is_reported_and_preserved(self) -> None:
+        state_path = self.project_dir / "state.json"
+        state_path.write_text("{broken", encoding="utf-8")
+        with self.assertRaises(an.ToolError) as caught:
+            self.wait()
+        self.assertIn("状态文件损坏", str(caught.exception))
+        self.assertIn("不会自动重建", str(caught.exception))
+        self.assertEqual(state_path.read_text(encoding="utf-8"), "{broken")
+
+
+class StdioWaitTests(TemporaryProjectMixin):
+    def run_server(self, payload: bytes, cwd: Path | None = None) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env[an.CONFIG_ENV] = str(self.tmp / "unused-config.json")
+        env[an.DATA_DIR_ENV] = str(self.data_dir)
+        env["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run(
+            [sys.executable, str(PROJECT_ROOT / "agent_notify.py")],
+            input=payload,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(cwd if cwd is not None else self.tmp),
+            env=env,
+            timeout=15,
+            check=False,
+        )
+
+    def test_wait_timeout_zero_over_stdio_keeps_stdout_protocol_only(self) -> None:
+        requests = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_instruction",
+                    "arguments": {"project": "proj-1", "timeout_seconds": 0},
+                },
+            },
+        ]
+        payload = (
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in requests)
+            + "\n"
+        ).encode("utf-8")
+        env = os.environ.copy()
+        env[an.CONFIG_ENV] = str(self.tmp / "unused-config.json")
+        env[an.DATA_DIR_ENV] = str(self.data_dir)
+        env["PYTHONIOENCODING"] = "utf-8"
+        process = subprocess.Popen(
+            [sys.executable, str(PROJECT_ROOT / "agent_notify.py")],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=str(self.tmp),
+            env=env,
+            text=True,
+            encoding="utf-8",
+        )
+        lines: list[str] = []
+        try:
+            self.assertIsNotNone(process.stdin)
+            self.assertIsNotNone(process.stdout)
+            process.stdin.write(payload.decode("utf-8"))
+            process.stdin.flush()
+
+            def reader() -> None:
+                for _ in range(2):
+                    line = process.stdout.readline()
+                    if line:
+                        lines.append(line)
+
+            thread = threading.Thread(target=reader, daemon=True)
+            thread.start()
+            thread.join(5)
+            self.assertFalse(thread.is_alive(), "等待服务端返回超时")
+            process.stdin.close()
+            self.assertEqual(process.wait(timeout=5), 0)
+            process.stdout.close()
+            process.stderr.close()
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            for stream in (process.stdout, process.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+        lines = [line.rstrip("\r\n") for line in lines]
+        self.assertEqual(len(lines), 2)
+        responses = [json.loads(line) for line in lines]
+        self.assertEqual([item["id"] for item in responses], [1, 2])
+        text = responses[1]["result"]["content"][0]["text"]
+        self.assertEqual(json.loads(text), {"status": "timeout"})
+
+    def test_cancel_notification_suppresses_wait_response(self) -> None:
+        requests = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_instruction",
+                    "arguments": {"project": "proj-1", "timeout_seconds": 600},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/cancelled",
+                "params": {"requestId": 2, "reason": "test cancel"},
+            },
+            {"jsonrpc": "2.0", "id": 3, "method": "ping"},
+        ]
+        payload = (
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in requests)
+            + "\n"
+        ).encode("utf-8")
+        completed = self.run_server(payload)
+        self.assertEqual(completed.returncode, 0)
+        lines = completed.stdout.splitlines()
+        responses = [json.loads(line) for line in lines]
+        ids = [item["id"] for item in responses]
+        self.assertIn(1, ids)
+        self.assertIn(3, ids)
+        self.assertNotIn(2, ids)
+        self.assertTrue(all("result" in item or "error" in item for item in responses))
+
+    def test_eof_while_waiting_exits_without_wait_response(self) -> None:
+        requests = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "wait_instruction",
+                    "arguments": {"project": "proj-1", "timeout_seconds": 600},
+                },
+            },
+        ]
+        payload = (
+            "\n".join(json.dumps(item, ensure_ascii=False) for item in requests)
+            + "\n"
+        ).encode("utf-8")
+        started = time.monotonic()
+        completed = self.run_server(payload)
+        elapsed = time.monotonic() - started
+        self.assertEqual(completed.returncode, 0)
+        self.assertLess(elapsed, 5.0)
+        responses = [json.loads(line) for line in completed.stdout.splitlines()]
+        self.assertEqual([item["id"] for item in responses], [1])
 
 
 if __name__ == "__main__":
