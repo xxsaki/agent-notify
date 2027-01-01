@@ -7,5 +7,6 @@
   "password": "your-app-password",
   "from": "your-address@gmail.com",
   "to": ["recipient@example.com"],
-  "data_dir": "../agent-notify-data"
+  "data_dir": "../agent-notify-data",
+  "wake_command": []
 }

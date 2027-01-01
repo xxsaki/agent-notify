@@ -1,4 +1,4 @@
-"""Agent Notify v0.2.0 的单元测试与协议集成测试。
+"""Agent Notify v0.3.0 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import copy
+import contextlib
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -18,6 +20,7 @@ import tempfile
 import threading
 import time
 import unittest
+from collections import namedtuple
 from email import policy
 from email.parser import BytesParser
 from pathlib import Path
@@ -72,10 +75,19 @@ class TemporaryProjectMixin(unittest.TestCase):
         self.config_path = self.tmp / "config.json"
         self.data_dir = self.tmp / "data"
         self._data_env = mock.patch.dict(
-            os.environ, {an.DATA_DIR_ENV: str(self.data_dir)}
+            os.environ,
+            {
+                an.DATA_DIR_ENV: str(self.data_dir),
+                an.CONFIG_ENV: str(self.tmp / "unused-config.json"),
+            },
         )
         self._data_env.start()
         self.addCleanup(self._data_env.stop)
+
+    def register(self, project: str = "proj-1", **overrides: object) -> Path:
+        data_dir = Path(overrides.pop("data_dir", self.data_dir))
+        result = an.register_project(project, data_dir=data_dir, **overrides)
+        return data_dir / result["entry"]["project"]
 
     def write_config(
         self, data: object, path: Path | None = None
@@ -90,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.2.0")
+        self.assertEqual(an.__version__, "0.3.0")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -971,7 +983,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.2.0"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.3.0"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1017,6 +1029,21 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(
             tools[0]["inputSchema"]["properties"]["status"]["enum"],
             list(an.VALID_STATUSES),
+        )
+
+    def test_v03_tools_schema_matches_v02_compact_json_snapshot(self) -> None:
+        # v0.2.0（提交 de6ff64）的 tools/list result 紧凑序列化快照：
+        # 1924 UTF-8 字节 / 1392 字符。任何 schema、描述、字段顺序变化都必须显式更新。
+        response = an.handle_request(self.request("tools/list", {}))
+        serialized = json.dumps(
+            response["result"], ensure_ascii=False, separators=(",", ":")
+        )
+        raw = serialized.encode("utf-8")
+        self.assertEqual(len(raw), 1924)
+        self.assertEqual(len(serialized), 1392)
+        self.assertEqual(
+            hashlib.sha256(raw).hexdigest(),
+            "ac88d8a33d3acaebc1be71515a8df22df956c9ea3b30402caf8e220751fe2e15",
         )
 
     def test_unknown_method_returns_standard_error_and_keeps_serving(self) -> None:
@@ -1217,7 +1244,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.2.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.3.0")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -1331,6 +1358,7 @@ class DataDirectoryTests(TemporaryProjectMixin):
         config_path = self.write_config({"data_dir": str(self.tmp / "configured")})
         with mock.patch.dict(os.environ, {an.CONFIG_ENV: str(config_path)}):
             os.environ.pop(an.DATA_DIR_ENV, None)
+            an.register_project("proj-1", data_dir=self.tmp / "configured")
             result = an.execute_wait_instruction(
                 {"project": "proj-1", "timeout_seconds": 0}
             )
@@ -1351,6 +1379,7 @@ class DataDirectoryTests(TemporaryProjectMixin):
     def test_wait_instruction_environment_data_dir_overrides_config(self) -> None:
         config_path = self.write_config({"data_dir": str(self.tmp / "ignored")})
         with mock.patch.dict(os.environ, {an.CONFIG_ENV: str(config_path)}):
+            self.register("proj-1")
             result = an.execute_wait_instruction(
                 {"project": "proj-1", "timeout_seconds": 0}
             )
@@ -1360,6 +1389,9 @@ class DataDirectoryTests(TemporaryProjectMixin):
 
     def test_wait_instruction_missing_config_uses_default_data_dir(self) -> None:
         home = self.tmp / "home"
+        an.register_project(
+            "proj-1", data_dir=home / "agent-notify-data"
+        )
         with mock.patch.dict(
             os.environ, {an.CONFIG_ENV: str(self.tmp / "missing.json")}
         ), mock.patch.object(Path, "home", return_value=home):
@@ -1414,6 +1446,7 @@ class RateLimitAndArchiveTests(TemporaryProjectMixin, FakeSMTPMixin):
         super().setUp()
         self.write_config(base_config())
         self.project = "proj-1"
+        self.register(self.project)
 
     def test_project_notify_writes_archive_fields_and_notification_id(self) -> None:
         smtp = self.make_smtp_mock()
@@ -1466,7 +1499,8 @@ class RateLimitAndArchiveTests(TemporaryProjectMixin, FakeSMTPMixin):
         self.assertIn("发送成功", text)
         self.assertFalse((self.data_dir / "log.md").exists())
         self.assertTrue((self.data_dir / "state.json").is_file())
-        self.assertFalse((self.data_dir / self.project).exists())
+        self.assertFalse((self.data_dir / self.project / "log.md").exists())
+        self.assertFalse((self.data_dir / self.project / "state.json").exists())
         self.assertEqual(smtp.send_message.call_count, 1)
 
     def test_same_task_and_status_is_rate_limited_for_five_minutes(self) -> None:
@@ -1488,7 +1522,9 @@ class RateLimitAndArchiveTests(TemporaryProjectMixin, FakeSMTPMixin):
         content = (self.data_dir / self.project / "log.md").read_text(
             encoding="utf-8"
         )
-        self.assertEqual(content.count("通知编号："), 1)
+        # 一条待发送记录 + 一条发送结果记录，同一通知编号出现两次，但只发了一封。
+        self.assertEqual(content.count("通知编号："), 2)
+        self.assertEqual(content.count("结果：发送成功"), 1)
 
     def test_different_task_or_status_is_not_rate_limited(self) -> None:
         smtp = self.make_smtp_mock()
@@ -1540,6 +1576,7 @@ class RateLimitAndArchiveTests(TemporaryProjectMixin, FakeSMTPMixin):
 
     def test_config_data_dir_is_used_when_environment_is_blank(self) -> None:
         self.write_config({**base_config(), "data_dir": "archive"})
+        self.register(self.project, data_dir=self.tmp / "archive")
         smtp = self.make_smtp_mock()
         with mock.patch.dict(os.environ, {an.DATA_DIR_ENV: ""}):
             with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
@@ -1553,7 +1590,7 @@ class RateLimitAndArchiveTests(TemporaryProjectMixin, FakeSMTPMixin):
 
     def test_corrupt_state_stops_notify_before_smtp_and_is_preserved(self) -> None:
         project_dir = self.data_dir / self.project
-        project_dir.mkdir(parents=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
         state_path = project_dir / "state.json"
         state_path.write_text("{broken", encoding="utf-8")
         smtp = self.make_smtp_mock()
@@ -1570,7 +1607,7 @@ class RateLimitAndArchiveTests(TemporaryProjectMixin, FakeSMTPMixin):
 
     def test_archive_write_failure_stops_notify_before_smtp(self) -> None:
         project_dir = self.data_dir / self.project
-        project_dir.mkdir(parents=True)
+        project_dir.mkdir(parents=True, exist_ok=True)
         (project_dir / "log.md").mkdir()
         smtp = self.make_smtp_mock()
         with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
@@ -1588,8 +1625,7 @@ class WaitInstructionTests(TemporaryProjectMixin):
     def setUp(self) -> None:
         super().setUp()
         self.project = "proj-1"
-        self.project_dir = self.data_dir / self.project
-        self.project_dir.mkdir(parents=True)
+        self.project_dir = self.register(self.project)
         self.instructions = self.project_dir / "instructions.jsonl"
 
     def instruction(
@@ -1844,6 +1880,7 @@ class WaitInstructionTests(TemporaryProjectMixin):
         self.assertIsNone(holder.get("result"))
 
     def test_different_projects_wait_independently(self) -> None:
+        self.register("proj-2")
         cancel = threading.Event()
         thread, holder = self.start_wait(timeout_seconds=5, cancel_event=cancel)
         self.wait_until_active()
@@ -1918,7 +1955,582 @@ class WaitInstructionTests(TemporaryProjectMixin):
         self.assertEqual(state_path.read_text(encoding="utf-8"), "{broken")
 
 
+class V03RegistrationAndBackfillTests(TemporaryProjectMixin, FakeSMTPMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+
+    def read_registry(self) -> list[dict[str, object]]:
+        return json.loads(
+            (self.data_dir / "projects.json").read_text(encoding="utf-8")
+        )["projects"]
+
+    def test_register_binds_existing_directory_and_appends_protocol_once(self) -> None:
+        project_dir = self.tmp / "source-project"
+        project_dir.mkdir()
+        (project_dir / "AGENTS.md").write_text("# 既有说明\n", encoding="utf-8")
+        first = an.register_project("proj-1", project_dir, data_dir=self.data_dir)
+        self.assertTrue(first["created"])
+        self.assertTrue(first["protocol_written"])
+        self.assertEqual(first["entry"]["path"], str(project_dir.resolve()))
+        self.assertEqual(len(self.read_registry()), 1)
+        registry = self.read_registry()[0]
+        self.assertEqual(set(registry), {"project", "path", "registered_at"})
+        self.assertTrue((self.data_dir / "proj-1" / "instructions.jsonl").is_file())
+        agents = (project_dir / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("# 既有说明", agents)
+        self.assertEqual(agents.count(an.PROTOCOL_START_MARKER), 1)
+        self.assertIn("`proj-1`", agents)
+        self.assertIn("wait_instruction", agents)
+
+        again = an.register_project("proj-1", project_dir, data_dir=self.data_dir)
+        self.assertFalse(again["created"])
+        self.assertFalse(again["protocol_written"])
+        self.assertEqual(len(self.read_registry()), 1)
+        self.assertEqual(
+            (project_dir / "AGENTS.md").read_text(encoding="utf-8").count(
+                an.PROTOCOL_START_MARKER
+            ),
+            1,
+        )
+
+    def test_register_errors_are_readable_and_do_not_overwrite(self) -> None:
+        with self.assertRaises(an.ToolError) as caught:
+            an.register_project("Bad Name", data_dir=self.data_dir)
+        self.assertIn("项目名不合法", str(caught.exception))
+        with self.assertRaises(an.ToolError) as caught:
+            an.register_project("proj-1", self.tmp / "missing", data_dir=self.data_dir)
+        self.assertIn("不存在或不是目录", str(caught.exception))
+        self.assertFalse((self.data_dir / "projects.json").exists())
+
+        first_dir = self.tmp / "first"
+        second_dir = self.tmp / "second"
+        first_dir.mkdir()
+        second_dir.mkdir()
+        an.register_project("proj-1", first_dir, data_dir=self.data_dir)
+        before = (self.data_dir / "projects.json").read_bytes()
+        with self.assertRaises(an.ToolError) as caught:
+            an.register_project("proj-1", second_dir, data_dir=self.data_dir)
+        self.assertIn("已登记到其他路径", str(caught.exception))
+        self.assertEqual((self.data_dir / "projects.json").read_bytes(), before)
+
+    def test_register_write_failure_reports_possible_side_effects(self) -> None:
+        project_dir = self.tmp / "bound"
+        project_dir.mkdir()
+        with mock.patch.object(
+            an,
+            "_write_registry_file",
+            side_effect=an.ToolError("项目登记表写入失败（OSError）；本次登记未完成。"),
+        ):
+            with self.assertRaises(an.ToolError) as caught:
+                an.register_project("proj-1", project_dir, data_dir=self.data_dir)
+        text = str(caught.exception)
+        self.assertIn("项目数据目录", text)
+        self.assertIn("AGENTS.md", text)
+        self.assertIn("尚未更新", text)
+        self.assertIn("重试", text)
+        self.assertFalse((self.data_dir / "projects.json").exists())
+
+    def test_unregister_keeps_data_and_reconcile_does_not_revive_it(self) -> None:
+        self.register("kept")
+        removed_dir = self.register("removed")
+        self.assertTrue((removed_dir / "instructions.jsonl").is_file())
+        before_registry = self.read_registry()
+        self.assertEqual([row["project"] for row in before_registry], ["kept", "removed"])
+        an.unregister_project("removed", data_dir=self.data_dir)
+        self.assertEqual([row["project"] for row in self.read_registry()], ["kept"])
+        self.assertTrue(removed_dir.is_dir())
+        an._reconcile_registry_at_startup(self.data_dir)
+        self.assertEqual([row["project"] for row in self.read_registry()], ["kept"])
+        with self.assertRaises(an.ToolError):
+            an.execute_wait_instruction(
+                {"project": "removed", "timeout_seconds": 0},
+                data_dir=self.data_dir,
+            )
+        with self.assertRaises(an.ToolError) as caught:
+            an.unregister_project("removed", data_dir=self.data_dir)
+        self.assertIn("未登记", str(caught.exception))
+
+        # 去掉绑定后，原标识仍可重新登记；旧指令文件不被清空。
+        instructions = removed_dir / "instructions.jsonl"
+        original = instructions.read_bytes()
+        again = an.register_project("removed", data_dir=self.data_dir)
+        self.assertTrue(again["created"])
+        self.assertEqual(instructions.read_bytes(), original)
+
+    def test_backfill_runs_once_when_registry_missing_and_not_afterward(self) -> None:
+        self.data_dir.mkdir()
+        for name in ("legacy-a", "legacy-b"):
+            (self.data_dir / name).mkdir()
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            text = an.execute_notify(
+                valid_arguments(task="兼容旧目录", project="legacy-a"),
+                config_path=self.config_path,
+                sent_at=FIXED_TIME,
+            )
+        self.assertIn("发送成功", text)
+        registry = self.read_registry()
+        self.assertEqual(
+            [row["project"] for row in registry], ["legacy-a", "legacy-b"]
+        )
+        self.assertTrue(all(row["path"] is None for row in registry))
+        legacy_b_log = (self.data_dir / "legacy-b" / "log.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("补登记", legacy_b_log)
+        self.assertIn("首次启动自动补登记", legacy_b_log)
+
+        (self.data_dir / "legacy-c").mkdir()
+        an._reconcile_registry_at_startup(self.data_dir)
+        self.assertNotIn(
+            "legacy-c", [row["project"] for row in self.read_registry()]
+        )
+        an.unregister_project("legacy-b", data_dir=self.data_dir)
+        an._reconcile_registry_at_startup(self.data_dir)
+        self.assertEqual(
+            [row["project"] for row in self.read_registry()], ["legacy-a"]
+        )
+        self.assertTrue((self.data_dir / "legacy-b" / "log.md").is_file())
+
+    def test_corrupt_registry_is_reported_and_not_overwritten(self) -> None:
+        self.data_dir.mkdir()
+        path = self.data_dir / "projects.json"
+        path.write_text("{broken", encoding="utf-8")
+        before = path.read_bytes()
+        with self.assertRaises(an.ToolError) as caught:
+            an._reconcile_registry_at_startup(self.data_dir)
+        self.assertIn("项目登记表损坏", str(caught.exception))
+        with self.assertRaises(an.ToolError):
+            an.register_project("proj-1", data_dir=self.data_dir)
+        self.assertEqual(path.read_bytes(), before)
+
+
+class V03CliTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+
+    def run_cli(
+        self,
+        *arguments: str,
+        config_path: Path | None = None,
+        include_data_env: bool = True,
+    ) -> subprocess.CompletedProcess:
+        env = os.environ.copy()
+        env[an.CONFIG_ENV] = str(config_path or self.config_path)
+        if include_data_env:
+            env[an.DATA_DIR_ENV] = str(self.data_dir)
+        else:
+            env.pop(an.DATA_DIR_ENV, None)
+        env["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", str(PROJECT_ROOT / "agent_notify.py"), *arguments],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(self.tmp),
+            env=env,
+            timeout=15,
+            check=False,
+        )
+
+    def test_help_lists_all_subcommands_and_bad_arguments_exit_2(self) -> None:
+        completed = self.run_cli("--help")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        for name in (
+            "register",
+            "unregister",
+            "list",
+            "status",
+            "doctor",
+            "instruct",
+            "notify",
+            "wait",
+        ):
+            self.assertIn(name, completed.stdout)
+        for bad_args in (
+            ("register",),
+            ("no-such-command",),
+            ("notify", "--status", "done", "--summary", "s"),
+            ("notify", "--task", "t", "--status", "bad", "--summary", "s"),
+            ("wait",),
+            ("wait", "proj-1", "--timeout", "-1"),
+            ("wait", "proj-1", "--timeout", "abc"),
+        ):
+            with self.subTest(args=bad_args):
+                completed = self.run_cli(*bad_args)
+                self.assertEqual(completed.returncode, 2, completed.stderr)
+                self.assertTrue(completed.stderr.strip())
+                self.assertNotIn("Traceback", completed.stderr)
+
+    def test_notify_argument_errors_are_exit_2_before_config_and_no_secret(self) -> None:
+        missing = self.tmp / "definitely-missing-config.json"
+        completed = self.run_cli(
+            "notify", "--task", "", "--status", "done", "--summary", "s",
+            config_path=missing,
+        )
+        self.assertEqual(completed.returncode, 2)
+        self.assertIn("task", completed.stderr)
+        self.assertNotIn("Traceback", completed.stderr)
+        self.assertEqual(completed.stdout, "")
+        completed = self.run_cli(
+            "notify", "--task", "t", "--status", "done", "--summary", "s",
+            config_path=missing,
+        )
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("配置错误", completed.stderr)
+        self.assertNotIn("Traceback", completed.stderr)
+        self.assertNotIn(SECRET_PASSWORD, completed.stderr)
+
+    def test_instruct_malformed_config_requires_env_data_dir_to_write(self) -> None:
+        self.config_path.write_text("{broken", encoding="utf-8")
+        # 没有 AGENT_NOTIFY_DATA_DIR 时不能猜测数据目录，拒绝写入。
+        refused = self.run_cli(
+            "instruct", "proj-1", "--text", "不应写入",
+            include_data_env=False,
+        )
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        self.assertIn("配置错误", refused.stderr)
+        self.assertNotIn("Traceback", refused.stderr)
+        self.assertFalse((self.data_dir / "proj-1").exists())
+
+        # 有显式数据目录时照写；配置损坏只警告并跳过唤醒。
+        self.register("proj-1")
+        written = self.run_cli("instruct", "proj-1", "--text", "环境变量指定目录")
+        self.assertEqual(written.returncode, 0, written.stdout + written.stderr)
+        self.assertIn("已跳过", written.stdout)
+        self.assertIn("配置错误", written.stderr)
+        self.assertIn("跳过唤醒", written.stderr)
+        lines = (self.data_dir / "proj-1" / "instructions.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(json.loads(lines[0])["text"], "环境变量指定目录")
+
+    def test_notify_aliases_and_success_output_with_mocked_execution(self) -> None:
+        for flag in ("--next", "--next-step"):
+            with self.subTest(flag=flag):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(
+                    an, "execute_notify", return_value="假成功输出"
+                ) as execute:
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        code = an.main(
+                            [
+                                "notify",
+                                "--task", "任务",
+                                "--status", "blocked",
+                                "--summary", "卡住了",
+                                "--project", "proj-1",
+                                "--source", "项目 / agent",
+                                "--details", "测试 3/3",
+                                "--risk", "无",
+                                flag, "下一步",
+                            ]
+                        )
+                self.assertEqual(code, 0)
+                self.assertEqual(stdout.getvalue().strip(), "假成功输出")
+                self.assertEqual(stderr.getvalue(), "")
+                execute.assert_called_once_with(
+                    {
+                        "task": "任务",
+                        "status": "blocked",
+                        "summary": "卡住了",
+                        "project": "proj-1",
+                        "source": "项目 / agent",
+                        "details": "测试 3/3",
+                        "risk": "无",
+                        "next": "下一步",
+                    }
+                )
+
+    def test_cli_register_list_status_unregister_roundtrip(self) -> None:
+        project_dir = self.tmp / "project"
+        project_dir.mkdir()
+        (project_dir / "AGENTS.md").write_text("# 保留\n", encoding="utf-8")
+        completed = self.run_cli(
+            "register", "proj-1", "--path", str(project_dir)
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("已登记", completed.stdout)
+        self.assertIn("已向", completed.stdout)
+        self.assertTrue((self.data_dir / "projects.json").is_file())
+        self.assertIn("# 保留", (project_dir / "AGENTS.md").read_text(encoding="utf-8"))
+        self.assertIn(
+            an.PROTOCOL_START_MARKER,
+            (project_dir / "AGENTS.md").read_text(encoding="utf-8"),
+        )
+
+        again = self.run_cli("register", "proj-1", "--path", str(project_dir))
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn("幂等成功", again.stdout)
+        self.assertEqual(
+            (project_dir / "AGENTS.md").read_text(encoding="utf-8").count(
+                an.PROTOCOL_START_MARKER
+            ),
+            1,
+        )
+        listed = self.run_cli("list")
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("proj-1", listed.stdout)
+        self.assertIn(str(project_dir.resolve()), listed.stdout)
+        status = self.run_cli("status")
+        self.assertEqual(status.returncode, 0, status.stderr)
+        self.assertIn("待领取", status.stdout)
+        detail = self.run_cli("status", "proj-1")
+        self.assertEqual(detail.returncode, 0, detail.stderr)
+        self.assertIn("proj-1", detail.stdout)
+
+        removed = self.run_cli("unregister", "proj-1")
+        self.assertEqual(removed.returncode, 0, removed.stderr)
+        self.assertIn("未删除项目数据目录", removed.stdout)
+        self.assertTrue((self.data_dir / "proj-1" / "instructions.jsonl").is_file())
+        self.assertNotIn("proj-1", [r["project"] for r in json.loads(
+            (self.data_dir / "projects.json").read_text(encoding="utf-8")
+        )["projects"]])
+        missing = self.run_cli("unregister", "proj-1")
+        self.assertEqual(missing.returncode, 1)
+        self.assertIn("未登记", missing.stderr)
+
+    def test_cli_instruct_and_wait_roundtrip(self) -> None:
+        self.register("proj-1")
+        text_file = self.tmp / "instruction.txt"
+        text_file.write_text("请继续任务", encoding="utf-8")
+        instructed = self.run_cli(
+            "instruct", "proj-1", "--text-file", str(text_file),
+            "--reply-to", "n-1", "--expires-hours", "2",
+        )
+        self.assertEqual(instructed.returncode, 0, instructed.stderr)
+        self.assertIn("指令已写入", instructed.stdout)
+        self.assertIn("唤醒命令：未启用", instructed.stdout)
+        lines = (self.data_dir / "proj-1" / "instructions.jsonl").read_text(
+            encoding="utf-8"
+        ).splitlines()
+        self.assertEqual(len(lines), 1)
+        entry = json.loads(lines[0])
+        self.assertEqual(entry["type"], "instruction")
+        self.assertEqual(entry["text"], "请继续任务")
+        self.assertEqual(entry["reply_to"], "n-1")
+        parsed_ts = dt.datetime.fromisoformat(entry["ts"])
+        parsed_exp = dt.datetime.fromisoformat(entry["expires_at"])
+        self.assertEqual(parsed_exp - parsed_ts, dt.timedelta(hours=2))
+        self.assertIsNotNone(parsed_ts.tzinfo)
+        self.assertIn(entry["id"], instructed.stdout)
+
+        waited = self.run_cli("wait", "proj-1", "--timeout", "0")
+        self.assertEqual(waited.returncode, 0, waited.stderr)
+        result = json.loads(waited.stdout)
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["id"], entry["id"])
+        self.assertEqual(result["type"], "instruction")
+        self.assertEqual(result["reply_to"], "n-1")
+        acked = self.run_cli(
+            "wait", "proj-1", "--timeout-seconds", "0", "--ack-id", entry["id"]
+        )
+        self.assertEqual(acked.returncode, 0, acked.stderr)
+        self.assertEqual(json.loads(acked.stdout), {"status": "timeout"})
+        again = self.run_cli(
+            "wait", "proj-1", "--timeout", "0", "--ack-id", entry["id"]
+        )
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertEqual(json.loads(again.stdout), {"status": "timeout"})
+        state = json.loads(
+            (self.data_dir / "proj-1" / "state.json").read_text(encoding="utf-8")
+        )
+        self.assertIsNone(state["pending"])
+        self.assertIn(entry["id"], state["consumed_ids"])
+
+    def test_cli_doctor_readonly_passes_with_valid_config(self) -> None:
+        self.register("proj-1")
+        before = sorted(
+            (path.relative_to(self.tmp).as_posix(), path.read_bytes() if path.is_file() else None)
+            for path in self.tmp.rglob("*")
+        )
+        completed = self.run_cli("doctor", "--no-network")
+        self.assertEqual(completed.returncode, 0, completed.stdout + completed.stderr)
+        self.assertIn("通过", completed.stdout)
+        self.assertIn("--no-network", completed.stdout)
+        self.assertIn("1 个已登记项目", completed.stdout)
+        self.assertNotIn(SECRET_PASSWORD, completed.stdout)
+        after = sorted(
+            (path.relative_to(self.tmp).as_posix(), path.read_bytes() if path.is_file() else None)
+            for path in self.tmp.rglob("*")
+        )
+        self.assertEqual(before, after)
+
+    def test_cli_doctor_reports_config_and_registry_errors_without_traceback(self) -> None:
+        bad_config = base_config()
+        bad_config.pop("password")
+        self.write_config(bad_config)
+        completed = self.run_cli("doctor", "--no-network")
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("password", completed.stdout)
+        self.assertNotIn("Traceback", completed.stdout + completed.stderr)
+        self.assertNotIn(SECRET_PASSWORD, completed.stdout + completed.stderr)
+
+        self.data_dir.mkdir(parents=True)
+        registry = self.data_dir / "projects.json"
+        registry.write_text("{bad", encoding="utf-8")
+        self.write_config(base_config())
+        before = registry.read_bytes()
+        completed = self.run_cli("doctor", "--no-network")
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("项目登记表", completed.stdout)
+        self.assertNotIn("Traceback", completed.stdout + completed.stderr)
+        self.assertEqual(registry.read_bytes(), before)
+
+    def test_cli_doctor_does_not_create_missing_data_directory(self) -> None:
+        completed = self.run_cli("doctor", "--no-network")
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("数据目录不存在", completed.stdout)
+        self.assertFalse(self.data_dir.exists())
+
+    def test_doctor_with_network_uses_login_probe_and_never_sends(self) -> None:
+        self.register("proj-1")
+        with mock.patch.object(an, "probe_smtp_login", return_value=None) as probe:
+            code, output = an.run_doctor(
+                config_path=self.config_path, no_network=False
+            )
+        self.assertEqual(code, 0, output)
+        self.assertIn("只登录后退出，未发送邮件", output)
+        probe.assert_called_once()
+        details = probe.call_args.args[0]
+        self.assertEqual(details["username"], SECRET_USERNAME)
+        self.assertNotIn(SECRET_PASSWORD, output)
+
+
+class V03WakeInstructionTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.register("proj-1")
+        self.instructions = self.data_dir / "proj-1" / "instructions.jsonl"
+
+    def test_invalid_wake_command_warns_but_instruction_is_kept(self) -> None:
+        data = base_config()
+        data["wake_command"] = "python -c print(1)"
+        self.write_config(data)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = an.execute_instruct(
+                "proj-1", "配置坏了也要写入", data_dir=self.data_dir,
+                config_path=self.config_path, now=FIXED_TIME,
+            )
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertFalse(result["wake_attempted"])
+        self.assertIn("wake_command", result["wake_warning"])
+        self.assertIn("已写入，但跳过唤醒", result["wake_warning"])
+        self.assertIn("wake_command", stderr.getvalue())
+        entry = json.loads(self.instructions.read_text(encoding="utf-8"))
+        self.assertEqual(entry["text"], "配置坏了也要写入")
+        self.assertEqual(entry["id"], result["id"])
+        with self.assertRaises(an.ConfigError) as caught:
+            an.load_config(self.config_path)
+        self.assertIn("wake_command", str(caught.exception))
+
+    def test_invalid_smtp_config_warns_but_skips_wake_and_keeps_instruction(self) -> None:
+        data = base_config()
+        data.pop("password")
+        data["wake_command"] = [sys.executable, "-c", "raise SystemExit(9)"]
+        self.write_config(data)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(an.subprocess, "run") as run:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                result = an.execute_instruct(
+                    "proj-1", "SMTP 配置无效时仍写入", data_dir=self.data_dir,
+                    config_path=self.config_path, now=FIXED_TIME,
+                )
+        run.assert_not_called()
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertFalse(result["wake_attempted"])
+        self.assertIn("password", result["wake_warning"])
+        self.assertIn("已写入，但跳过唤醒", result["wake_warning"])
+        self.assertIn("password", stderr.getvalue())
+        entry = json.loads(self.instructions.read_text(encoding="utf-8"))
+        self.assertEqual(entry["text"], "SMTP 配置无效时仍写入")
+
+    def test_wake_command_subprocess_output_never_reaches_stdout(self) -> None:
+        data = base_config()
+        data["wake_command"] = [
+            sys.executable,
+            "-c",
+            "import sys; print('wake-STDOUT'); sys.stderr.write('wake-STDERR\\n')",
+        ]
+        self.write_config(data)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = an.execute_instruct(
+                "proj-1", "唤醒测试", data_dir=self.data_dir,
+                config_path=self.config_path, now=FIXED_TIME,
+            )
+        self.assertTrue(result["wake_attempted"])
+        self.assertIsNone(result["wake_warning"])
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(len(self.instructions.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_wake_timeout_and_failures_are_warnings_not_write_failures(self) -> None:
+        data = base_config()
+        data["wake_command"] = ["fake-wake-command"]
+        self.write_config(data)
+        cases = [
+            (subprocess.TimeoutExpired(["fake"], 15), "超过 15 秒"),
+            (FileNotFoundError("missing"), "找不到可执行文件"),
+            (OSError("denied"), "无法启动"),
+        ]
+        for exc, expected in cases:
+            with self.subTest(expected=expected):
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(an.subprocess, "run", side_effect=exc):
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        result = an.execute_instruct(
+                            "proj-1", f"指令-{expected}", data_dir=self.data_dir,
+                            config_path=self.config_path, now=FIXED_TIME,
+                        )
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertTrue(result["wake_attempted"])
+                self.assertIn(expected, result["wake_warning"])
+                self.assertIn(f"指令-{expected}", self.instructions.read_text(encoding="utf-8"))
+        completed = subprocess.CompletedProcess(["fake"], 7)
+        with mock.patch.object(an.subprocess, "run", return_value=completed):
+            self.assertEqual(
+                an._run_wake_command(["fake"]),
+                "wake_command 退出码 7；跳过唤醒",
+            )
+
+    def test_instruct_nonzero_exit_and_non_utf8_agents_behavior(self) -> None:
+        data = base_config()
+        data["wake_command"] = [sys.executable, "-c", "import sys; sys.exit(3)"]
+        self.write_config(data)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            result = an.execute_instruct(
+                "proj-1", "退出码测试", data_dir=self.data_dir,
+                config_path=self.config_path, now=FIXED_TIME,
+            )
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertIn("退出码 3", stderr.getvalue())
+        self.assertTrue(result["wake_attempted"])
+        self.assertIn("退出码 3", result["wake_warning"])
+
+        invalid_project = self.tmp / "invalid-utf8"
+        invalid_project.mkdir()
+        (invalid_project / "AGENTS.md").write_bytes(b"\xff\xfe")
+        with self.assertRaises(an.ToolError) as caught:
+            an.register_project("proj-2", invalid_project, data_dir=self.data_dir)
+        self.assertIn("不是 UTF-8 文本", str(caught.exception))
+        self.assertNotIn("proj-2", [r["project"] for r in json.loads(
+            (self.data_dir / "projects.json").read_text(encoding="utf-8")
+        )["projects"]])
+
+
 class StdioWaitTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.register("proj-1")
+
     def run_server(self, payload: bytes, cwd: Path | None = None) -> subprocess.CompletedProcess:
         env = os.environ.copy()
         env[an.CONFIG_ENV] = str(self.tmp / "unused-config.json")
@@ -2073,6 +2685,913 @@ class StdioWaitTests(TemporaryProjectMixin):
         self.assertLess(elapsed, 5.0)
         responses = [json.loads(line) for line in completed.stdout.splitlines()]
         self.assertEqual([item["id"] for item in responses], [1])
+
+
+class V03RegistryConcurrencyTests(TemporaryProjectMixin):
+    def test_concurrent_register_unregister_list_no_corruption(self) -> None:
+        old_names = [f"old-{index}" for index in range(4)]
+        for name in old_names:
+            self.register(name)
+        new_names = [f"new-{index}" for index in range(8)]
+        removed_names = old_names[:2]
+        errors: list[BaseException] = []
+        snapshots: list[tuple[str, ...]] = []
+        stop = threading.Event()
+        barrier = threading.Barrier(len(new_names) + len(removed_names) + 2)
+
+        def register_one(name: str) -> None:
+            try:
+                barrier.wait(timeout=5)
+                an.register_project(name, data_dir=self.data_dir)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def unregister_one(name: str) -> None:
+            try:
+                barrier.wait(timeout=5)
+                an.unregister_project(name, data_dir=self.data_dir)
+            except BaseException as exc:
+                errors.append(exc)
+
+        def list_until_done() -> None:
+            try:
+                barrier.wait(timeout=5)
+                while not stop.is_set():
+                    names = tuple(
+                        row["project"] for row in an.list_projects(self.data_dir)
+                    )
+                    snapshots.append(names)
+                    time.sleep(0.001)
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            *(threading.Thread(target=register_one, args=(name,), daemon=True) for name in new_names),
+            *(threading.Thread(target=unregister_one, args=(name,), daemon=True) for name in removed_names),
+            threading.Thread(target=list_until_done, daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            barrier.wait(timeout=5)
+            for thread in threads[:-1]:
+                thread.join(timeout=20)
+                self.assertFalse(thread.is_alive(), "并发登记线程未在时限内结束")
+            stop.set()
+            threads[-1].join(timeout=5)
+            self.assertFalse(threads[-1].is_alive(), "并发读取线程未在时限内结束")
+        finally:
+            stop.set()
+            for thread in threads:
+                thread.join(timeout=2)
+        if errors:
+            self.fail(f"并发登记出现异常：{errors!r}")
+
+        registry_path = self.data_dir / "projects.json"
+        registry = json.loads(registry_path.read_text(encoding="utf-8"))
+        names = [row["project"] for row in registry["projects"]]
+        self.assertEqual(
+            sorted(names), sorted(new_names + old_names[2:])
+        )
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(snapshots)
+        for snapshot in snapshots:
+            self.assertEqual(len(snapshot), len(set(snapshot)))
+            self.assertTrue(set(snapshot).issubset(set(old_names + new_names)))
+        self.assertEqual(
+            [path.name for path in self.data_dir.glob("*.tmp")], []
+        )
+        self.assertEqual(
+            [path.name for path in self.data_dir.glob(".*.tmp")], []
+        )
+
+
+class V03ConcurrencyTests(TemporaryProjectMixin, FakeSMTPMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+
+    def test_two_projects_waiters_receive_own_instructions_without_crosstalk(self) -> None:
+        projects = ["concurrent-a", "concurrent-b"]
+        for project in projects:
+            self.register(project)
+        results: dict[str, str | None] = {}
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(len(projects) + 1)
+
+        def waiter(project: str) -> None:
+            try:
+                barrier.wait(timeout=5)
+                results[project] = an.execute_wait_instruction(
+                    {"project": project, "timeout_seconds": 5},
+                    data_dir=self.data_dir,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=waiter, args=(project,), daemon=True)
+            for project in projects
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            barrier.wait(timeout=5)
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline and not all(
+                an._is_waiter_active(self.data_dir / project)
+                for project in projects
+            ):
+                time.sleep(0.01)
+            self.assertTrue(
+                all(an._is_waiter_active(self.data_dir / project) for project in projects)
+            )
+            sent = {
+                project: an.execute_instruct(
+                    project,
+                    f"只给 {project} 的指令",
+                    data_dir=self.data_dir,
+                    config_path=self.config_path,
+                    now=FIXED_TIME,
+                )
+                for project in projects
+            }
+        finally:
+            for thread in threads:
+                thread.join(timeout=8)
+        if errors:
+            self.fail(f"并发等待出现异常：{errors!r}")
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        for project in projects:
+            self.assertIsNotNone(results.get(project))
+            delivered = json.loads(results[project])
+            self.assertEqual(delivered["status"], "ok")
+            self.assertEqual(delivered["type"], "instruction")
+            self.assertEqual(delivered["text"], f"只给 {project} 的指令")
+            self.assertEqual(delivered["id"], sent[project]["id"])
+            acked = an.execute_wait_instruction(
+                {
+                    "project": project,
+                    "timeout_seconds": 0,
+                    "ack_id": delivered["id"],
+                },
+                data_dir=self.data_dir,
+                now=FIXED_TIME,
+            )
+            self.assertEqual(json.loads(acked), {"status": "timeout"})
+        for project in projects:
+            log = (self.data_dir / project / "log.md").read_text(encoding="utf-8")
+            self.assertIn(f"只给 {project} 的指令", log)
+        self.assertNotIn(
+            "只给 concurrent-b 的指令",
+            (self.data_dir / "concurrent-a" / "log.md").read_text(encoding="utf-8"),
+        )
+        self.assertNotIn(
+            "只给 concurrent-a 的指令",
+            (self.data_dir / "concurrent-b" / "log.md").read_text(encoding="utf-8"),
+        )
+
+    def test_concurrent_instruct_and_wait_no_lost_or_partial_lines(self) -> None:
+        project = "stream-proj"
+        self.register(project)
+        payloads = [f"并发指令-{index}" for index in range(6)]
+        received: list[dict[str, object]] = []
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(len(payloads) + 1)
+
+        def writer(text: str) -> None:
+            try:
+                barrier.wait(timeout=5)
+                an.execute_instruct(
+                    project,
+                    text,
+                    data_dir=self.data_dir,
+                    config_path=self.config_path,
+                    now=FIXED_TIME,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        def waiter() -> None:
+            try:
+                barrier.wait(timeout=5)
+                deadline = time.monotonic() + 10
+                pending_ack: str | None = None
+                while len(received) < len(payloads) and time.monotonic() < deadline:
+                    arguments: dict[str, object] = {
+                        "project": project,
+                        "timeout_seconds": 1,
+                    }
+                    if pending_ack is not None:
+                        arguments["ack_id"] = pending_ack
+                    raw = an.execute_wait_instruction(
+                        arguments,
+                        data_dir=self.data_dir,
+                        now=FIXED_TIME,
+                    )
+                    self.assertIsNotNone(raw)
+                    result = json.loads(raw)
+                    # 带 ack_id 的调用确认上一条后，可能在同一调用里返回下一条指令。
+                    pending_ack = None
+                    if result["status"] == "ok":
+                        received.append(result)
+                        pending_ack = str(result["id"])
+                if pending_ack is not None:
+                    ack_raw = an.execute_wait_instruction(
+                        {
+                            "project": project,
+                            "timeout_seconds": 0,
+                            "ack_id": pending_ack,
+                        },
+                        data_dir=self.data_dir,
+                        now=FIXED_TIME,
+                    )
+                    self.assertEqual(json.loads(ack_raw), {"status": "timeout"})
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            *(threading.Thread(target=writer, args=(text,), daemon=True) for text in payloads),
+            threading.Thread(target=waiter, daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+        if errors:
+            self.fail(f"并发写入/等待出现异常：{errors!r}")
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(received), len(payloads))
+        self.assertEqual(
+            sorted(str(item["text"]) for item in received), sorted(payloads)
+        )
+        self.assertEqual(
+            len({str(item["id"]) for item in received}), len(payloads)
+        )
+        lines = (
+            self.data_dir / project / "instructions.jsonl"
+        ).read_text(encoding="utf-8").splitlines()
+        entries = [json.loads(line) for line in lines]
+        self.assertEqual(sorted(entry["text"] for entry in entries), sorted(payloads))
+        self.assertEqual(len({entry["id"] for entry in entries}), len(payloads))
+        state = json.loads(
+            (self.data_dir / project / "state.json").read_text(encoding="utf-8")
+        )
+        self.assertIsNone(state["pending"])
+        self.assertTrue(
+            {entry["id"] for entry in entries}.issubset(set(state["consumed_ids"]))
+        )
+
+    def test_concurrent_notify_distinct_projects_isolated_logs_and_limits(self) -> None:
+        projects = ["notify-a", "notify-b", "notify-c"]
+        for project in projects:
+            self.register(project)
+        smtp_mocks: list[mock.MagicMock] = []
+
+        def smtp_factory(*args: object, **kwargs: object) -> mock.MagicMock:
+            smtp = self.make_smtp_mock()
+            smtp_mocks.append(smtp)
+            return smtp
+
+        results: dict[str, str] = {}
+        errors: list[BaseException] = []
+        barrier = threading.Barrier(len(projects))
+
+        def sender(project: str) -> None:
+            try:
+                barrier.wait(timeout=5)
+                results[project] = an.execute_notify(
+                    valid_arguments(
+                        task="并发通知测试",
+                        summary=f"摘要只属于 {project}",
+                        project=project,
+                    ),
+                    config_path=self.config_path,
+                    sent_at=FIXED_TIME,
+                    now=FIXED_TIME,
+                    data_dir=self.data_dir,
+                )
+            except BaseException as exc:
+                errors.append(exc)
+
+        threads = [
+            threading.Thread(target=sender, args=(project,), daemon=True)
+            for project in projects
+        ]
+        with mock.patch.object(an.smtplib, "SMTP_SSL", side_effect=smtp_factory):
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=15)
+        if errors:
+            self.fail(f"并发通知出现异常：{errors!r}")
+        for thread in threads:
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(len(smtp_mocks), len(projects))
+        self.assertTrue(all(item.send_message.call_count == 1 for item in smtp_mocks))
+        for project in projects:
+            self.assertIn("发送成功", results[project])
+            log = (self.data_dir / project / "log.md").read_text(encoding="utf-8")
+            self.assertIn(f"摘要只属于 {project}", log)
+            for other in projects:
+                if other != project:
+                    self.assertNotIn(f"摘要只属于 {other}", log)
+            state = json.loads(
+                (self.data_dir / project / "state.json").read_text(encoding="utf-8")
+            )
+            self.assertEqual(len(state["rate_limits"]), 1)
+            self.assertIn(project, next(iter(state["rate_limits"])))
+
+
+class V03RegistrationCoverageTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+
+    def tree_snapshot(self) -> list[tuple[str, bool, bytes, int]]:
+        return sorted(
+            (
+                path.relative_to(self.tmp).as_posix(),
+                path.is_dir(),
+                b"" if path.is_dir() else path.read_bytes(),
+                path.stat().st_mtime_ns,
+            )
+            for path in self.tmp.rglob("*")
+        )
+
+    def test_register_creates_empty_instruction_file_and_protocol_rules(self) -> None:
+        source = self.tmp / "source-project"
+        source.mkdir()
+        result = an.register_project(
+            "proj-1", source, data_dir=self.data_dir, now=FIXED_TIME
+        )
+        self.assertEqual(result["entry"]["registered_at"], FIXED_TIME.isoformat())
+        self.assertIsNone(an.register_project("proj-2", data_dir=self.data_dir)["entry"]["path"])
+        self.assertEqual(
+            (self.data_dir / "proj-1" / "instructions.jsonl").read_bytes(), b""
+        )
+        self.assertTrue((self.data_dir / "proj-2" / "instructions.jsonl").is_file())
+
+        protocol = (source / "AGENTS.md").read_text(encoding="utf-8")
+        for expected in (
+            an.PROTOCOL_START_MARKER,
+            an.PROTOCOL_END_MARKER,
+            "`proj-1`",
+            "`wait_instruction`",
+            "`notify`",
+            "`ack_id`",
+            "续等 2 次",
+            "commit",
+            "push",
+            "config.json",
+            "密码",
+        ):
+            self.assertIn(expected, protocol)
+
+    def test_unregistered_notify_and_wait_have_no_side_effects(self) -> None:
+        with mock.patch.object(
+            an.smtplib, "SMTP_SSL", side_effect=AssertionError("不应连接 SMTP")
+        ):
+            with self.assertRaises(an.ToolError) as caught:
+                an.execute_notify(
+                    valid_arguments(project="ghost"),
+                    config_path=self.config_path,
+                    data_dir=self.data_dir,
+                )
+        self.assertIn("项目未登记", str(caught.exception))
+        self.assertFalse(self.data_dir.exists())
+        with self.assertRaises(an.ToolError) as caught:
+            an.execute_wait_instruction(
+                {"project": "ghost", "timeout_seconds": 0},
+                data_dir=self.data_dir,
+                now=FIXED_TIME,
+            )
+        self.assertIn("项目未登记", str(caught.exception))
+        self.assertFalse(self.data_dir.exists())
+
+    def test_list_status_doctor_are_strictly_read_only(self) -> None:
+        self.register("proj-1")
+        before = self.tree_snapshot()
+        rows = an.list_projects(self.data_dir, now=FIXED_TIME)
+        status, had_error = an.status_projects(self.data_dir, "proj-1", now=FIXED_TIME)
+        with mock.patch.object(
+            an, "probe_smtp_login", side_effect=AssertionError("不应联网")
+        ):
+            code, report = an.run_doctor(
+                config_path=self.config_path, no_network=True
+            )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["project"], "proj-1")
+        self.assertEqual(rows[0]["stats"]["total"], 0)
+        self.assertEqual(status, rows)
+        self.assertFalse(had_error)
+        self.assertEqual(code, 0, report)
+        self.assertEqual(before, self.tree_snapshot())
+        self.assertFalse((self.data_dir / "proj-1" / ".waiter.lock").exists())
+
+    def run_server_with_initialize(self) -> subprocess.CompletedProcess:
+        messages = [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "unit-test", "version": "0"},
+                },
+            },
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        ]
+        env = os.environ.copy()
+        env[an.CONFIG_ENV] = str(self.config_path)
+        env[an.DATA_DIR_ENV] = str(self.data_dir)
+        env["PYTHONIOENCODING"] = "utf-8"
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", str(PROJECT_ROOT / "agent_notify.py")],
+            input="".join(json.dumps(item) + "\n" for item in messages),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+            cwd=str(self.tmp), env=env, timeout=15, check=False,
+        )
+
+    def test_server_startup_backfills_legacy_and_survives_corrupt_registry(self) -> None:
+        self.data_dir.mkdir()
+        legacy = self.data_dir / "legacy-a"
+        legacy.mkdir()
+        completed = self.run_server_with_initialize()
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        responses = [json.loads(line) for line in completed.stdout.splitlines()]
+        self.assertEqual([item["id"] for item in responses], [1, 2])
+        self.assertIn("result", responses[0])
+        self.assertEqual(responses[1]["result"], {})
+        self.assertNotIn("[agent-notify]", completed.stdout)
+        registry = json.loads(
+            (self.data_dir / "projects.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual([item["project"] for item in registry["projects"]], ["legacy-a"])
+        self.assertIsNone(registry["projects"][0]["path"])
+        self.assertTrue((legacy / "log.md").is_file())
+        self.assertFalse((legacy / "instructions.jsonl").exists())
+
+        corrupt_data = self.tmp / "corrupt-data"
+        corrupt_data.mkdir()
+        (corrupt_data / "projects.json").write_text("{broken", encoding="utf-8")
+        before = (corrupt_data / "projects.json").read_bytes()
+        original_data = self.data_dir
+        self.data_dir = corrupt_data
+        try:
+            broken = self.run_server_with_initialize()
+        finally:
+            self.data_dir = original_data
+        self.assertEqual(broken.returncode, 0, broken.stderr)
+        self.assertEqual(
+            [json.loads(line)["id"] for line in broken.stdout.splitlines()], [1, 2]
+        )
+        self.assertIn("启动补登记跳过（ToolError）", broken.stderr)
+        self.assertEqual((corrupt_data / "projects.json").read_bytes(), before)
+
+
+class V03InstructAndStatusCoverageTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+        self.register("proj-1")
+        self.instructions = self.data_dir / "proj-1" / "instructions.jsonl"
+
+    def test_instruct_validation_and_4000_boundary_leave_file_unchanged(self) -> None:
+        invalid_cases = [
+            {"text": "   "},
+            {"text": "a" * 4001},
+            {"text": "x", "expires_hours": 0},
+            {"text": "x", "expires_hours": 8761},
+            {"text": "x", "expires_hours": True},
+            {"text": "x", "expires_hours": 1.5},
+            {"text": "x", "instruction_type": "bad"},
+            {"text": "x", "reply_to": " "},
+        ]
+        for case in invalid_cases:
+            with self.subTest(case=case):
+                with self.assertRaises(an.ToolError):
+                    an.execute_instruct(
+                        "proj-1",
+                        case["text"],
+                        instruction_type=case.get("instruction_type", "instruction"),
+                        reply_to=case.get("reply_to"),
+                        expires_hours=case.get("expires_hours", 24),
+                        data_dir=self.data_dir,
+                        config_path=self.config_path,
+                        now=FIXED_TIME,
+                    )
+                self.assertEqual(self.instructions.read_bytes(), b"")
+
+        accepted = an.execute_instruct(
+            "proj-1", "a" * 4000, data_dir=self.data_dir,
+            config_path=self.config_path, now=FIXED_TIME,
+        )
+        self.assertEqual(len(json.loads(self.instructions.read_text(encoding="utf-8"))["text"]), 4000)
+        self.assertEqual(accepted["type"], "instruction")
+        self.assertTrue(accepted["path"].endswith("instructions.jsonl"))
+        before = self.instructions.read_bytes()
+        with self.assertRaises(an.ToolError):
+            an.execute_instruct(
+                "proj-1", "b" * 4001, data_dir=self.data_dir,
+                config_path=self.config_path, now=FIXED_TIME,
+            )
+        self.assertEqual(self.instructions.read_bytes(), before)
+
+    def test_instruct_retries_generated_id_collision(self) -> None:
+        stamp = FIXED_TIME.strftime("%Y%m%d-%H%M%S")
+        old_id = f"instr-{stamp}-aaaaaa"
+        existing = {
+            "id": old_id,
+            "type": "instruction",
+            "text": "旧指令",
+            "ts": FIXED_TIME.isoformat(),
+            "expires_at": (FIXED_TIME + dt.timedelta(hours=24)).isoformat(),
+        }
+        self.instructions.write_text(
+            json.dumps(existing, ensure_ascii=False, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        with mock.patch.object(
+            an.secrets, "token_hex", side_effect=["aaaaaa", "bbbbbb"]
+        ) as generator:
+            result = an.execute_instruct(
+                "proj-1", "新指令", data_dir=self.data_dir,
+                config_path=self.config_path, now=FIXED_TIME,
+            )
+        self.assertEqual(result["id"], f"instr-{stamp}-bbbbbb")
+        self.assertEqual(generator.call_count, 2)
+        ids = [
+            json.loads(line)["id"]
+            for line in self.instructions.read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(ids, [old_id, result["id"]])
+
+    def test_status_counts_waiting_and_pending_with_wait_semantics(self) -> None:
+        an.execute_instruct(
+            "proj-1", "过期指令", instruction_type="instruction",
+            data_dir=self.data_dir, config_path=self.config_path,
+            now=FIXED_TIME - dt.timedelta(days=3),
+        )
+        an.execute_instruct(
+            "proj-1", "待领取 wait_user", instruction_type="wait_user",
+            data_dir=self.data_dir, config_path=self.config_path, now=FIXED_TIME,
+        )
+        an.execute_instruct(
+            "proj-1", "待领取 stop", instruction_type="stop",
+            data_dir=self.data_dir, config_path=self.config_path, now=FIXED_TIME,
+        )
+        before, _ = an.status_projects(self.data_dir, "proj-1", now=FIXED_TIME)
+        stats = before[0]["stats"]
+        self.assertEqual((stats["waiting"], stats["pending_count"], stats["total"]), (2, 0, 2))
+        self.assertEqual(stats["pending_ids"], [])
+
+        first = an.execute_wait_instruction(
+            {"project": "proj-1", "timeout_seconds": 0},
+            data_dir=self.data_dir, now=FIXED_TIME,
+        )
+        self.assertEqual(json.loads(first)["type"], "wait_user")
+        middle, _ = an.status_projects(self.data_dir, "proj-1", now=FIXED_TIME)
+        self.assertEqual(middle[0]["stats"]["waiting"], 1)
+        self.assertEqual(middle[0]["stats"]["pending_count"], 0)
+        second = an.execute_wait_instruction(
+            {"project": "proj-1", "timeout_seconds": 0},
+            data_dir=self.data_dir, now=FIXED_TIME,
+        )
+        self.assertEqual(json.loads(second)["type"], "stop")
+
+        delivered = an.execute_instruct(
+            "proj-1", "需要确认", data_dir=self.data_dir,
+            config_path=self.config_path, now=FIXED_TIME,
+        )
+        received = json.loads(
+            an.execute_wait_instruction(
+                {"project": "proj-1", "timeout_seconds": 0},
+                data_dir=self.data_dir, now=FIXED_TIME,
+            )
+        )
+        self.assertEqual(received["id"], delivered["id"])
+        later = an.execute_instruct(
+            "proj-1", "后续待领取", instruction_type="wait_user",
+            data_dir=self.data_dir, config_path=self.config_path,
+            now=FIXED_TIME + dt.timedelta(minutes=1),
+        )
+        after, _ = an.status_projects(
+            self.data_dir, "proj-1", now=FIXED_TIME + dt.timedelta(minutes=2)
+        )
+        stats = after[0]["stats"]
+        self.assertEqual((stats["waiting"], stats["pending_count"], stats["total"]), (1, 1, 2))
+        self.assertEqual(stats["pending_ids"], [delivered["id"]])
+        # 再次等待并确认，pending 清空且不重复计为待领取。
+        acked = json.loads(
+            an.execute_wait_instruction(
+                {"project": "proj-1", "timeout_seconds": 1, "ack_id": delivered["id"]},
+                data_dir=self.data_dir, now=FIXED_TIME + dt.timedelta(minutes=2),
+            )
+        )
+        self.assertEqual(acked["id"], later["id"])
+        self.assertEqual(acked["type"], "wait_user")
+        final, _ = an.status_projects(
+            self.data_dir, "proj-1", now=FIXED_TIME + dt.timedelta(minutes=2)
+        )
+        self.assertEqual(final[0]["stats"]["pending_count"], 0)
+        self.assertEqual(final[0]["stats"]["total"], 0)
+
+    def test_status_recent_five_and_last_notification_from_project_log(self) -> None:
+        # 使用独立的模拟连接，逐个发送六条通知。
+        for index in range(6):
+            moment = FIXED_TIME + dt.timedelta(minutes=index + 1)
+            smtp = mock.MagicMock()
+            smtp.__enter__.return_value = smtp
+            smtp.__exit__.return_value = False
+            smtp.send_message.return_value = {}
+            with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+                an.execute_notify(
+                    valid_arguments(
+                        task=f"任务{index + 1}", summary=f"摘要{index + 1}",
+                        project="proj-1",
+                    ),
+                    config_path=self.config_path, data_dir=self.data_dir,
+                    sent_at=moment, now=moment,
+                )
+        rows, had_error = an.status_projects(
+            self.data_dir, "proj-1", now=FIXED_TIME + dt.timedelta(minutes=7)
+        )
+        self.assertFalse(had_error)
+        stats = rows[0]["stats"]
+        self.assertEqual(len(stats["recent"]), 5)
+        self.assertEqual(
+            [item["title"] for item in stats["recent"]],
+            ["通知结果", "通知", "通知结果", "通知", "通知结果"],
+        )
+        self.assertEqual(
+            stats["last_notification"]["status"], "成功（服务器已接受）"
+        )
+        listed = an.list_projects(
+            self.data_dir, now=FIXED_TIME + dt.timedelta(minutes=7)
+        )
+        self.assertEqual(listed[0]["project"], "proj-1")
+        self.assertEqual(listed[0]["stats"]["recent"][0]["title"], "通知结果")
+        self.assertEqual(set(listed[0]["stats"]["recent"][0]), {"time", "title", "summary"})
+
+    def test_status_reports_active_waiter_without_creating_lock(self) -> None:
+        result: dict[str, object] = {}
+
+        def waiter() -> None:
+            try:
+                result["text"] = an.execute_wait_instruction(
+                    {"project": "proj-1", "timeout_seconds": 1},
+                    data_dir=self.data_dir, now=FIXED_TIME,
+                )
+            except BaseException as exc:
+                result["error"] = exc
+
+        thread = threading.Thread(target=waiter, daemon=True)
+        thread.start()
+        active = False
+        try:
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                rows, _ = an.status_projects(self.data_dir, "proj-1", now=FIXED_TIME)
+                if rows[0]["stats"]["waiter_active"]:
+                    active = True
+                    break
+                time.sleep(0.02)
+        finally:
+            thread.join(timeout=5)
+        self.assertTrue(active)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("error", result)
+        self.assertEqual(json.loads(str(result["text"]))["status"], "timeout")
+        rows, _ = an.status_projects(self.data_dir, "proj-1", now=FIXED_TIME)
+        self.assertFalse(rows[0]["stats"]["waiter_active"])
+
+
+class V03DoctorCoverageTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+        self.register("proj-1")
+
+    def test_doctor_python_version_below_310_fails_and_reports_reminders(self) -> None:
+        VersionInfo = namedtuple(
+            "version_info", "major minor micro releaselevel serial"
+        )
+        with mock.patch.object(
+            an.sys, "version_info", VersionInfo(3, 9, 0, "final", 0)
+        ):
+            code, report = an.run_doctor(
+                config_path=self.config_path, no_network=True
+            )
+        self.assertEqual(code, 1, report)
+        self.assertIn("[失败] Python 版本", report)
+        for marker in ("240", "600", "660000", "notify", "wait_instruction", "0.3.0"):
+            self.assertIn(marker, report)
+
+    def test_doctor_no_network_and_failed_config_skip_smtp_without_probe(self) -> None:
+        with mock.patch.object(an, "probe_smtp_login") as probe:
+            code, report = an.run_doctor(
+                config_path=self.config_path, no_network=True
+            )
+        self.assertEqual(code, 0, report)
+        self.assertIn("[跳过] SMTP 登录", report)
+        probe.assert_not_called()
+
+        bad = base_config()
+        bad.pop("password")
+        self.write_config(bad)
+        with mock.patch.object(an, "probe_smtp_login") as probe:
+            code, report = an.run_doctor(
+                config_path=self.config_path, no_network=False
+            )
+        self.assertEqual(code, 1, report)
+        self.assertIn("password", report)
+        self.assertIn("[跳过] SMTP 登录：配置校验失败", report)
+        self.assertNotIn(SECRET_PASSWORD, report)
+        probe.assert_not_called()
+
+    def test_doctor_probe_failure_categories_and_missing_project_dir(self) -> None:
+        for category, expected in (
+            ("auth", "应用专用密码"),
+            ("connection", "smtp_host"),
+        ):
+            with self.subTest(category=category):
+                with mock.patch.object(
+                    an, "probe_smtp_login", return_value=(category, "模拟原因")
+                ) as probe:
+                    code, report = an.run_doctor(
+                        config_path=self.config_path, no_network=False
+                    )
+                self.assertEqual(code, 1, report)
+                self.assertIn(expected, report)
+                self.assertNotIn(SECRET_PASSWORD, report)
+                probe.assert_called_once()
+        (self.data_dir / "proj-1").rename(self.tmp / "moved-project")
+        code, report = an.run_doctor(
+            config_path=self.config_path, no_network=True
+        )
+        self.assertEqual(code, 1, report)
+        self.assertIn("已登记项目的数据目录缺失", report)
+        self.assertIn("proj-1", report)
+
+
+class V03InstructCliCoverageTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+        self.register("proj-1")
+        self.instructions = self.data_dir / "proj-1" / "instructions.jsonl"
+
+    def test_instruct_text_file_bom_and_cli_validation(self) -> None:
+        text_file = self.tmp / "instruction.txt"
+        text_file.write_bytes(b"\xef\xbb\xbfhello\r\nsecond line")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = an.main(
+                [
+                    "instruct", "proj-1", "--text-file", str(text_file),
+                    "--type", "wait_user", "--reply-to", "notif-1",
+                    "--expires-hours", "1",
+                ]
+            )
+        self.assertEqual(code, 0, stderr.getvalue())
+        self.assertIn("指令已写入", stdout.getvalue())
+        self.assertIn("指令 ID：instr-", stdout.getvalue())
+        lines = self.instructions.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 1)
+        entry = json.loads(lines[0])
+        self.assertEqual(entry["text"], "hello\r\nsecond line")
+        self.assertEqual(entry["type"], "wait_user")
+        self.assertEqual(entry["reply_to"], "notif-1")
+        expires_at = dt.datetime.fromisoformat(entry["expires_at"])
+        issued_at = dt.datetime.fromisoformat(entry["ts"])
+        self.assertEqual(expires_at - issued_at, dt.timedelta(hours=1))
+        before = self.instructions.read_bytes()
+
+        for invalid_text in (
+            None,
+            ("--text", "x", "--text-file", str(text_file)),
+        ):
+            with self.subTest(invalid_text=invalid_text):
+                args = ["instruct", "proj-1"]
+                if invalid_text is not None:
+                    args.extend(invalid_text)
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                    code = an.main(args)
+                self.assertEqual(code, 2)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertNotIn("Traceback", stderr.getvalue())
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = an.main(["instruct", "proj-1", "--text", "x", "--expires-hours", "0"])
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(self.instructions.read_bytes(), before)
+
+        missing = self.tmp / "missing.txt"
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = an.main(["instruct", "proj-1", "--text-file", str(missing)])
+        self.assertEqual(code, 1)
+        self.assertIn("文件不存在", stderr.getvalue())
+        self.assertEqual(self.instructions.read_bytes(), before)
+
+
+class V03WakeCoverageTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self.register("proj-1")
+
+    def test_wake_disabled_by_default_and_config_example_is_valid(self) -> None:
+        self.write_config(base_config())
+        with mock.patch.object(an.subprocess, "run") as run:
+            result = an.execute_instruct(
+                "proj-1", "无唤醒配置", data_dir=self.data_dir,
+                config_path=self.config_path, now=FIXED_TIME,
+            )
+        self.assertFalse(result["wake_attempted"])
+        self.assertIsNone(result["wake_warning"])
+        run.assert_not_called()
+        example_path = PROJECT_ROOT / "config.example.json"
+        example_data = json.loads(example_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(example_data, dict)
+        self.assertEqual(example_data["wake_command"], [])
+        self.assertIsNone(an.load_config(example_path).get("wake_command"))
+
+    def test_invalid_wake_shapes_are_skipped_without_execution(self) -> None:
+        invalid_values: list[object] = [
+            "python -c print(1)",
+            [123],
+            [""],
+            ["python"] + ["arg"] * 32,
+            ["python", "x" * 1001],
+        ]
+        for invalid in invalid_values:
+            with self.subTest(invalid=invalid):
+                data = base_config()
+                data["wake_command"] = invalid
+                self.write_config(data)
+                with self.assertRaises(an.ConfigError) as caught:
+                    an.load_config(self.config_path)
+                self.assertIn("wake_command", str(caught.exception))
+                stdout, stderr = io.StringIO(), io.StringIO()
+                with mock.patch.object(an.subprocess, "run") as run:
+                    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        result = an.execute_instruct(
+                            "proj-1", f"无效配置-{type(invalid).__name__}",
+                            data_dir=self.data_dir, config_path=self.config_path,
+                            now=FIXED_TIME,
+                        )
+                run.assert_not_called()
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertFalse(result["wake_attempted"])
+                self.assertIn("wake_command", result["wake_warning"])
+                self.assertIn("wake_command", stderr.getvalue())
+        self.assertIn("无效配置", (self.data_dir / "proj-1" / "instructions.jsonl").read_text(encoding="utf-8"))
+
+    def test_wake_runs_once_without_shell_or_instruction_content(self) -> None:
+        data = base_config()
+        data["wake_command"] = [sys.executable, "-c", "raise SystemExit(0)"]
+        self.write_config(data)
+        completed = subprocess.CompletedProcess(["wake"], 0)
+        with mock.patch.object(an.subprocess, "run", return_value=completed) as run:
+            result = an.execute_instruct(
+                "proj-1", "SECRET-INSTRUCTION-BODY", data_dir=self.data_dir,
+                config_path=self.config_path, now=FIXED_TIME,
+            )
+        self.assertTrue(result["wake_attempted"])
+        self.assertIsNone(result["wake_warning"])
+        run.assert_called_once()
+        called_args, called_kwargs = run.call_args
+        self.assertEqual(called_args[0], data["wake_command"])
+        self.assertNotIn("SECRET-INSTRUCTION-BODY", " ".join(map(str, called_args[0])))
+        self.assertFalse(called_kwargs["shell"])
+        self.assertEqual(called_kwargs["timeout"], 15)
+        self.assertIs(called_kwargs["stdout"], subprocess.DEVNULL)
+        self.assertIs(called_kwargs["stderr"], subprocess.DEVNULL)
+
+    def test_wake_not_called_when_validation_or_registration_fails(self) -> None:
+        data = base_config()
+        data["wake_command"] = [sys.executable, "-c", "raise SystemExit(0)"]
+        self.write_config(data)
+        with mock.patch.object(an.subprocess, "run") as run:
+            with self.assertRaises(an.ToolError):
+                an.execute_instruct(
+                    "proj-1", "  ", data_dir=self.data_dir,
+                    config_path=self.config_path, now=FIXED_TIME,
+                )
+            with self.assertRaises(an.ToolError):
+                an.execute_instruct(
+                    "ghost", "未登记", data_dir=self.data_dir,
+                    config_path=self.config_path, now=FIXED_TIME,
+                )
+        run.assert_not_called()
 
 
 if __name__ == "__main__":

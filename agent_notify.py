@@ -6,6 +6,7 @@ v0.1.0 仅内置邮件通道。程序只使用 Python 标准库，标准输出�
 
 from __future__ import annotations
 
+import argparse
 import datetime as dt
 import json
 import os
@@ -13,18 +14,20 @@ import re
 import secrets
 import smtplib
 import ssl
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from email.message import EmailMessage
 from email.utils import formatdate, make_msgid
 from pathlib import Path
-from typing import Any, BinaryIO, Mapping
+from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"
@@ -48,6 +51,16 @@ STATE_LOCK_TIMEOUT_SECONDS = 5.0
 RATE_LIMIT_WINDOW_SECONDS = 300
 MAX_TRACKED_IDS = 1000
 MAX_INSTRUCTION_CHARS = 4000
+MIN_EXPIRES_HOURS = 1
+MAX_EXPIRES_HOURS = 8760
+PROJECTS_FILENAME = "projects.json"
+PROJECTS_LOCK_FILENAME = ".projects.lock"
+AGENTS_FILENAME = "AGENTS.md"
+WAKE_TIMEOUT_SECONDS = 15
+WAKE_MAX_ARGS = 32
+WAKE_MAX_ARG_CHARS = 1000
+PROTOCOL_START_MARKER = "<!-- agent-notify:protocol v1 -->"
+PROTOCOL_END_MARKER = "<!-- /agent-notify:protocol v1 -->"
 PROJECT_PATTERN = re.compile(r"^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$")
 PROJECT_RULE = (
     "project 须为 1–64 位小写字母、数字、下划线或连字符，首尾须为字母或数字。"
@@ -151,6 +164,10 @@ class ValidationError(ToolError):
 
 class ConfigError(ToolError):
     """配置文件读取或校验错误。"""
+
+
+class CliUsageError(Exception):
+    """CLI 参数校验失败：退出码 2（不是运行期发送/配置错误）。"""
 
 
 class ChannelSendError(Exception):
@@ -346,6 +363,29 @@ def _has_header_break(value: str) -> bool:
     return "\r" in value or "\n" in value
 
 
+def _validate_wake_command_value(value: Any) -> list[str] | None:
+    """校验 wake_command；None 与空数组表示关闭唤醒。返回规范化副本。"""
+
+    if value is None:
+        return None
+    if not isinstance(value, list):
+        raise ConfigError("配置错误：wake_command 必须是字符串数组。")
+    if not value:
+        return None
+    if len(value) > WAKE_MAX_ARGS:
+        raise ConfigError(f"配置错误：wake_command 最多允许 {WAKE_MAX_ARGS} 项。")
+    if not isinstance(value[0], str) or not value[0].strip():
+        raise ConfigError("配置错误：wake_command 第一项必须是非空字符串。")
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ConfigError(f"配置错误：wake_command[{index}] 必须是字符串。")
+        if len(item) > WAKE_MAX_ARG_CHARS:
+            raise ConfigError(
+                f"配置错误：wake_command[{index}] 超过 {WAKE_MAX_ARG_CHARS} 字符。"
+            )
+    return list(value)
+
+
 def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
     """读取并校验配置文件；错误信息不包含字段值，更不会回显密码。"""
 
@@ -450,6 +490,12 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
         elif raw_data_dir is not None:
             errors.append("data_dir 必须是非空字符串")
 
+    wake_command: list[str] | None = None
+    try:
+        wake_command = _validate_wake_command_value(raw.get("wake_command"))
+    except ConfigError as exc:
+        errors.append(str(exc).removeprefix("配置错误：").rstrip("。"))
+
     if errors:
         raise ConfigError("配置错误：" + "；".join(errors) + "。")
 
@@ -465,6 +511,8 @@ def load_config(path: str | os.PathLike[str]) -> dict[str, Any]:
     }
     if data_dir is not None:
         loaded["data_dir"] = data_dir
+    if wake_command is not None:
+        loaded["wake_command"] = wake_command
     return loaded
 
 
@@ -1108,6 +1156,778 @@ def _timeout_result_text(clamped: bool) -> str:
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+# ---------------------------------------------------------------------------
+# v0.3.0 项目登记、只读状态与 instruct CLI
+
+
+def _validate_project_name(project: Any) -> str:
+    if not isinstance(project, str) or PROJECT_PATTERN.fullmatch(project) is None:
+        raise ToolError("项目名不合法：" + PROJECT_RULE + "。")
+    return project
+
+
+def _registry_path(data_dir: Path) -> Path:
+    return data_dir / PROJECTS_FILENAME
+
+
+def _read_registry_file(data_dir: Path) -> dict[str, Any] | None:
+    """严格只读；缺文件返回 None，损坏时报可读错误且不修改文件。"""
+
+    path = _registry_path(data_dir)
+    text: str | None = None
+    try:
+        for attempt in range(20):
+            try:
+                if not path.exists():
+                    return None
+                text = path.read_text(encoding="utf-8")
+                break
+            except PermissionError:
+                # Windows 上 os.replace 期间，并发的只读 list 可能短暂遇到
+                # 共享冲突；短暂重试，不把瞬时冲突当成损坏或权限永久错误。
+                if attempt == 19:
+                    raise
+                time.sleep(0.01)
+        assert text is not None
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法读取项目登记表 {path}：{detail}。") from None
+    except UnicodeDecodeError:
+        raise ToolError(
+            f"项目登记表损坏：{path} 不是 UTF-8 文本；未修改该文件。"
+        ) from None
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ToolError(
+            f"项目登记表损坏：{path} 不是有效 JSON（第 {exc.lineno} 行）。"
+            "未修改该文件。"
+        ) from None
+    if not isinstance(raw, dict) or not isinstance(raw.get("projects"), list):
+        raise ToolError(
+            f"项目登记表损坏：{path} 顶层必须是含 projects 数组的对象；未修改该文件。"
+        )
+    entries: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    allowed_keys = {"project", "path", "registered_at"}
+    for index, item in enumerate(raw["projects"]):
+        if not isinstance(item, dict):
+            raise ToolError(f"项目登记表损坏：projects[{index}] 不是对象；未修改该文件。")
+        project = item.get("project")
+        if (
+            not isinstance(project, str)
+            or PROJECT_PATTERN.fullmatch(project) is None
+        ):
+            raise ToolError(
+                f"项目登记表损坏：projects[{index}].project 不是合法项目名；未修改该文件。"
+            )
+        unknown = set(item) - allowed_keys
+        if unknown:
+            raise ToolError(
+                f"项目登记表损坏：项目 {project} 含不支持的字段；未修改该文件。"
+            )
+        if project in seen:
+            raise ToolError(
+                f"项目登记表损坏：项目 {project} 重复登记；未修改该文件。"
+            )
+        seen.add(project)
+        project_path = item.get("path")
+        if project_path is not None and (
+            not isinstance(project_path, str) or not project_path.strip()
+        ):
+            raise ToolError(
+                f"项目登记表损坏：项目 {project} 的 path 必须是非空字符串或 null；未修改该文件。"
+            )
+        registered_at = item.get("registered_at")
+        if _parse_iso_aware(registered_at) is None:
+            raise ToolError(
+                f"项目登记表损坏：项目 {project} 的 registered_at 必须是带时区的 ISO 8601 时间；未修改该文件。"
+            )
+        entries.append(
+            {
+                "project": project,
+                "path": project_path,
+                "registered_at": registered_at,
+            }
+        )
+    return {"projects": entries}
+
+
+def _write_registry_file(data_dir: Path, registry: Mapping[str, Any]) -> None:
+    path = _registry_path(data_dir)
+    temporary: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+        )
+        temporary = Path(name)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(registry, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        for attempt in range(20):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                # 并发的只读列表可能正在短暂打开旧文件；有限重试后再报错。
+                if attempt == 19:
+                    raise
+                time.sleep(0.01)
+        temporary = None
+    except Exception as exc:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+        raise ToolError(
+            f"项目登记表写入失败（{type(exc).__name__}）；本次登记未完成。"
+        ) from None
+
+
+@contextmanager
+def _acquire_registry_lock(data_dir: Path) -> Iterator[FileLock]:
+    _ensure_directory(data_dir, "数据目录")
+    lock = FileLock(
+        data_dir / PROJECTS_LOCK_FILENAME, timeout=STATE_LOCK_TIMEOUT_SECONDS
+    )
+    try:
+        lock.acquire()
+    except FileLockBusy:
+        raise ToolError(
+            f"项目登记表被占用，等待锁超时（{STATE_LOCK_TIMEOUT_SECONDS:g} 秒），本次未执行。"
+        ) from None
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法打开项目登记表锁：{detail}。本次未执行。") from None
+    try:
+        yield lock
+    finally:
+        lock.release()
+
+
+def _backfill_registry_locked(data_dir: Path) -> dict[str, Any] | None:
+    """在已持有登记锁时读取；仅在 projects.json 缺失时补登记一次。"""
+
+    registry = _read_registry_file(data_dir)
+    if registry is not None:
+        return registry
+    try:
+        project_dirs = sorted(
+            (
+                item
+                for item in data_dir.iterdir()
+                if item.is_dir()
+                and PROJECT_PATTERN.fullmatch(item.name) is not None
+            ),
+            key=lambda item: item.name,
+        )
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法扫描数据目录以补登记：{detail}。") from None
+    if not project_dirs:
+        return None
+    now = _now_aware()
+    entries = [
+        {
+            "project": item.name,
+            "path": None,
+            "registered_at": now.isoformat(timespec="seconds"),
+        }
+        for item in project_dirs
+    ]
+    for item in project_dirs:
+        _log_block(
+            item / "log.md",
+            "补登记",
+            ["首次启动自动补登记（v0.3.0 兼容旧数据目录）；项目路径未绑定。"],
+            now,
+        )
+    registry = {"projects": entries}
+    _write_registry_file(data_dir, registry)
+    return registry
+
+
+def _ensure_registry_ready(data_dir: Path) -> dict[str, Any] | None:
+    """脏读路径：不创建数据目录；表缺失且无旧项目目录时不写任何文件。"""
+
+    if not data_dir.is_dir():
+        return None
+    path = _registry_path(data_dir)
+    if path.exists():
+        return _read_registry_file(data_dir)
+    # 先确认确有旧项目目录再取锁，避免空目录下的启动也留下锁文件。
+    try:
+        has_projects = any(
+            item.is_dir() and PROJECT_PATTERN.fullmatch(item.name) is not None
+            for item in data_dir.iterdir()
+        )
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法读取数据目录：{detail}。") from None
+    if not has_projects:
+        return None
+    with _acquire_registry_lock(data_dir):
+        return _backfill_registry_locked(data_dir)
+
+
+def _reconcile_registry_at_startup(data_dir: Path) -> None:
+    """MCP 启动时仅在 projects.json 缺失的首次初始化中补登记。"""
+
+    # 已有登记表时不再扫描目录：unregister 留下的数据目录不得被自动登记回来。
+    _ensure_registry_ready(data_dir)
+
+
+def _require_registered(data_dir: Path, project: str) -> dict[str, Any]:
+    registry = _ensure_registry_ready(data_dir)
+    if registry is not None:
+        for entry in registry["projects"]:
+            if entry["project"] == project:
+                return entry
+    raise ToolError(
+        f"项目未登记：{project}。请先运行：python agent_notify.py register {project}"
+        "（可用 --path 绑定项目目录）。"
+    )
+
+
+def _ensure_project_storage(data_dir: Path, project: str) -> Path:
+    directory = data_dir / project
+    _ensure_directory(directory, "项目数据目录")
+    instructions = directory / "instructions.jsonl"
+    try:
+        with instructions.open("ab"):
+            pass
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法创建指令文件：{detail}。本次未完成。") from None
+    return directory
+
+
+def _protocol_snippet(project: str) -> str:
+    lines = [
+        PROTOCOL_START_MARKER,
+        "",
+        "## Agent Notify 通知协议",
+        "",
+        f"- 本项目在 Agent Notify 中的 `project` 标识为：`{project}`。",
+        "- 新会话开始时，先调用 `wait_instruction`（`project` 填本标识，`timeout_seconds=0`）检查是否有预置指令；有则按指令执行，无则正常开工。",
+        "- 任务完成、卡住、失败或有问题时，调用 `notify` 通知（`project` 填本标识），随后调用 `wait_instruction` 等待指导。",
+        "- 收到 `instruction` 后执行，并在下一次 `wait_instruction` 调用中带 `ack_id` 确认；`wait_user` / `stop` 返回即停，无需 ack；同一条指令只执行一次；超时后最多续等 2 次。",
+        "- 未获得明确批准，不执行 commit、push、创建远程仓库等操作。",
+        "- 不读取 `config.json`；不把密码、账号、密钥等敏感信息写入通知内容。",
+        PROTOCOL_END_MARKER,
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _append_protocol_if_missing(path: Path, project: str) -> bool:
+    try:
+        if path.exists():
+            existing = path.read_text(encoding="utf-8")
+        else:
+            existing = ""
+    except UnicodeDecodeError:
+        raise ToolError(
+            f"无法写入协作协议：{path} 不是 UTF-8 文本；未修改该文件。"
+        ) from None
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法读取 {path} 以追加协作协议：{detail}。") from None
+    if PROTOCOL_START_MARKER in existing:
+        return False
+    separator = "\n" if existing else ""
+    try:
+        with path.open("a", encoding="utf-8", newline="\n") as handle:
+            handle.write(separator + _protocol_snippet(project))
+            handle.flush()
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法追加协作协议到 {path}：{detail}。") from None
+    return True
+
+
+def _normalize_registered_path(raw: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ToolError("参数错误：--path 必须是非空路径。")
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        candidate = Path.cwd() / candidate
+    try:
+        candidate = candidate.resolve()
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法解析 --path 指向的目录：{detail}。") from None
+    if not candidate.is_dir():
+        raise ToolError(f"--path 不存在或不是目录：{candidate}。未修改任何项目登记。")
+    return candidate
+
+
+def _same_path(left: str, right: Path) -> bool:
+    return os.path.normcase(os.path.normpath(left)) == os.path.normcase(
+        os.path.normpath(str(right))
+    )
+
+
+def register_project(
+    project: str,
+    path: str | os.PathLike[str] | None = None,
+    *,
+    data_dir: Path,
+    now: Any = None,
+) -> dict[str, Any]:
+    project = _validate_project_name(project)
+    normalized = _normalize_registered_path(str(path)) if path is not None else None
+    _ensure_directory(data_dir, "数据目录")
+    with _acquire_registry_lock(data_dir):
+        registry = _backfill_registry_locked(data_dir)
+        if registry is None:
+            registry = {"projects": []}
+        entries: list[dict[str, Any]] = registry["projects"]
+        entry = next((item for item in entries if item["project"] == project), None)
+        is_new = entry is None
+        changed = False
+        protocol_written = False
+        if entry is None:
+            entry = {
+                "project": project,
+                "path": str(normalized) if normalized is not None else None,
+                "registered_at": _now_aware(now).isoformat(timespec="seconds"),
+            }
+            changed = True
+        elif normalized is not None:
+            stored_path = entry.get("path")
+            if stored_path is not None and not _same_path(stored_path, normalized):
+                raise ToolError(
+                    f"项目 {project} 已登记到其他路径，不能覆盖；未修改登记表。"
+                )
+            if stored_path is None:
+                entry["path"] = str(normalized)
+                changed = True
+        try:
+            _ensure_project_storage(data_dir, project)
+            if normalized is not None:
+                protocol_written = _append_protocol_if_missing(
+                    normalized / AGENTS_FILENAME, project
+                )
+        except ToolError as exc:
+            raise ToolError(
+                f"{exc} 注意：项目数据目录或 instructions.jsonl 可能已创建；"
+                "项目登记表尚未更新，可直接重试 register（重复执行是安全的）。"
+            ) from None
+        if changed:
+            if is_new:
+                entries.append(entry)
+            try:
+                _write_registry_file(data_dir, registry)
+            except ToolError as exc:
+                raise ToolError(
+                    f"{exc} 注意：项目数据目录与 instructions.jsonl 可能已创建，"
+                    "项目 AGENTS.md 中的协议片段可能已写入；项目登记表尚未更新，"
+                    "可直接重试 register（重复执行是安全的）。"
+                ) from None
+    return {
+        "created": is_new,
+        "path_changed": changed and not is_new,
+        "protocol_written": protocol_written,
+        "entry": entry,
+    }
+
+
+def unregister_project(project: str, *, data_dir: Path) -> None:
+    project = _validate_project_name(project)
+    # 先严格只读预检，确保对确定未登记的项目不创建锁文件或任何其他文件。
+    registry = _read_registry_file(data_dir)
+    if registry is None or not any(
+        item["project"] == project for item in registry["projects"]
+    ):
+        # 没有登记表时，可能需要先按 Q2 补登记旧目录；仅当确有旧项目目录才取锁写入。
+        if registry is None and data_dir.is_dir():
+            try:
+                has_projects = any(
+                    item.is_dir()
+                    and PROJECT_PATTERN.fullmatch(item.name) is not None
+                    for item in data_dir.iterdir()
+                )
+            except OSError as exc:
+                detail = exc.strerror or type(exc).__name__
+                raise ToolError(f"无法读取数据目录：{detail}。") from None
+            if has_projects:
+                with _acquire_registry_lock(data_dir):
+                    registry = _backfill_registry_locked(data_dir)
+            if registry is None or not any(
+                item["project"] == project for item in registry["projects"]
+            ):
+                raise ToolError(f"项目未登记：{project}。未修改任何文件。")
+        else:
+            raise ToolError(f"项目未登记：{project}。未修改任何文件。")
+    with _acquire_registry_lock(data_dir):
+        registry = _read_registry_file(data_dir)
+        if registry is None:
+            raise ToolError(f"项目未登记：{project}。未修改任何文件。")
+        remaining = [
+            item for item in registry["projects"] if item["project"] != project
+        ]
+        if len(remaining) == len(registry["projects"]):
+            raise ToolError(f"项目未登记：{project}。未修改任何文件。")
+        _write_registry_file(data_dir, {"projects": remaining})
+
+
+def _parse_log_blocks(path: Path) -> list[dict[str, Any]]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
+    except UnicodeDecodeError:
+        raise ToolError(f"项目日志损坏：{path} 不是 UTF-8 文本。") from None
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法读取项目日志：{detail}。") from None
+    blocks: list[dict[str, Any]] = []
+    current: dict[str, Any] | None = None
+    heading_re = re.compile(
+        r"^## (\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} [+-]\d{2}:\d{2}) (.+)$"
+    )
+    for line in text.splitlines():
+        matched = heading_re.match(line)
+        if matched:
+            current = {
+                "time": matched.group(1),
+                "title": matched.group(2),
+                "lines": [],
+            }
+            blocks.append(current)
+        elif current is not None and line.startswith("- "):
+            current["lines"].append(line[2:])
+    return blocks
+
+
+def _is_waiter_active(project_dir: Path) -> bool:
+    """只读探测等待锁是否被占用；不创建、不截断、不写入锁文件。"""
+
+    path = project_dir / ".waiter.lock"
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    mutex = _process_mutex(path)
+    if mutex.locked():
+        return True
+    if size == 0:
+        return False
+    handle: BinaryIO | None = None
+    try:
+        handle = path.open("r+b")
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            return False
+        import fcntl
+
+        try:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        return False
+    except OSError:
+        return True
+    finally:
+        if handle is not None:
+            handle.close()
+
+
+def _project_stats(
+    data_dir: Path, project: str, *, now: dt.datetime
+) -> dict[str, Any]:
+    directory = data_dir / project
+    if not directory.is_dir():
+        raise ToolError(f"项目数据目录缺失：{directory}。")
+    state_path = directory / "state.json"
+    state = _read_state(state_path)
+    seen = set(state["seen_ids"]) | set(state["consumed_ids"])
+    pending = state["pending"]
+    pending_ids: list[str] = []
+    if isinstance(pending, dict) and isinstance(pending.get("id"), str):
+        pending_expires = _parse_iso_aware(pending.get("expires_at"))
+        if pending_expires is not None and now < pending_expires:
+            pending_ids.append(pending["id"])
+    pending_set = set(pending_ids)
+    waiting = 0
+    instructions_path = directory / "instructions.jsonl"
+    try:
+        data = instructions_path.read_bytes() if instructions_path.exists() else b""
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法读取指令文件：{detail}。") from None
+    last_newline = data.rfind(b"\n")
+    complete = data[: last_newline + 1] if last_newline >= 0 else b""
+    encountered: set[str] = set()
+    for raw_line in complete.split(b"\n")[:-1]:
+        if raw_line.endswith(b"\r"):
+            raw_line = raw_line[:-1]
+        if not raw_line:
+            continue
+        try:
+            value = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+            continue
+        instruction, error = _validate_instruction_data(value)
+        if error is not None or instruction is None:
+            continue
+        ident = instruction["id"]
+        if ident in encountered:
+            continue
+        encountered.add(ident)
+        if ident in seen or ident in pending_set:
+            continue
+        if now >= instruction["expires_at"]:
+            continue
+        waiting += 1
+    blocks = _parse_log_blocks(directory / "log.md")
+    last_notification: dict[str, str] | None = None
+    for block in blocks:
+        title = block["title"]
+        if title == "通知":
+            last_notification = {"time": block["time"], "status": "未知"}
+        elif title == "通知结果":
+            result_text = next(
+                (line for line in block["lines"] if line.startswith("结果：")),
+                "",
+            )
+            if "失败" in result_text:
+                status = "失败"
+            elif "成功" in result_text or "接受" in result_text:
+                status = "成功（服务器已接受）"
+            else:
+                status = "未知"
+            last_notification = {"time": block["time"], "status": status}
+    recent: list[dict[str, str]] = []
+    for block in reversed(blocks[-5:]):
+        first_line = block["lines"][0] if block["lines"] else ""
+        if len(first_line) > 100:
+            first_line = first_line[:100] + "…"
+        recent.append(
+            {"time": block["time"], "title": block["title"], "summary": first_line}
+        )
+    return {
+        "waiting": waiting,
+        "pending_ids": pending_ids,
+        "pending_count": len(pending_ids),
+        "total": waiting + len(pending_ids),
+        "waiter_active": _is_waiter_active(directory),
+        "last_notification": last_notification,
+        "recent": recent,
+    }
+
+
+def list_projects(data_dir: Path, *, now: Any = None) -> list[dict[str, Any]]:
+    """只读列出登记项目；单项目统计错误保留在该行，不写任何文件。"""
+
+    registry = _read_registry_file(data_dir)
+    if registry is None:
+        return []
+    current = _now_aware(now)
+    rows: list[dict[str, Any]] = []
+    for entry in registry["projects"]:
+        row = dict(entry)
+        try:
+            row["stats"] = _project_stats(data_dir, entry["project"], now=current)
+            row["error"] = None
+        except ToolError as exc:
+            row["stats"] = None
+            row["error"] = str(exc)
+        rows.append(row)
+    rows.sort(key=lambda row: row["project"])
+    return rows
+
+
+def status_projects(
+    data_dir: Path,
+    project: str | None = None,
+    *,
+    now: Any = None,
+) -> tuple[list[dict[str, Any]], bool]:
+    """只读汇总；返回 (rows, had_row_error)。指定项目未登记直接报错。"""
+
+    rows = list_projects(data_dir, now=now)
+    if project is not None:
+        project = _validate_project_name(project)
+        registry = _read_registry_file(data_dir)
+        if registry is None or not any(
+            item["project"] == project for item in registry["projects"]
+        ):
+            raise ToolError(
+                f"项目未登记：{project}。请先运行 register {project}。未修改任何文件。"
+            )
+        rows = [row for row in rows if row["project"] == project]
+    return rows, any(row["error"] is not None for row in rows)
+
+
+def _read_wake_command_tolerant(config_path: Path) -> list[str] | None:
+    """instruct 用：完整校验配置；无效时由调用方只警告并跳过唤醒。"""
+
+    # instruct 的指令写入本身不依赖 SMTP。但配置存在且可解析时，SMTP 字段
+    # 或 wake_command 非法都不得触发唤醒，应告警后把本次唤醒当作跳过。
+    try:
+        with config_path.open("rb"):
+            pass
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ConfigError(
+            f"配置错误：无法读取配置文件 {config_path}：{detail}。"
+        ) from None
+    return load_config(config_path).get("wake_command")
+
+
+def _run_wake_command(command: list[str]) -> str | None:
+    try:
+        completed = subprocess.run(
+            command,
+            shell=False,
+            timeout=WAKE_TIMEOUT_SECONDS,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return f"wake_command 超过 {WAKE_TIMEOUT_SECONDS} 秒，已终止；跳过唤醒"
+    except FileNotFoundError:
+        return "wake_command 找不到可执行文件；跳过唤醒"
+    except (OSError, ValueError) as exc:
+        return f"wake_command 无法启动（{type(exc).__name__}）；跳过唤醒"
+    if completed.returncode != 0:
+        return f"wake_command 退出码 {completed.returncode}；跳过唤醒"
+    return None
+
+
+def execute_instruct(
+    project: str,
+    text: str,
+    *,
+    instruction_type: str = "instruction",
+    reply_to: str | None = None,
+    expires_hours: Any = 24,
+    data_dir: str | os.PathLike[str] | None = None,
+    config_path: str | os.PathLike[str] | None = None,
+    now: Any = None,
+) -> dict[str, Any]:
+    """写入一条负责人指令；唤醒失败只记 stderr 警告，不回滚指令。"""
+
+    project = _validate_project_name(project)
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("指令正文不能为空。")
+    if len(text) > MAX_INSTRUCTION_CHARS:
+        raise ToolError(
+            f"指令正文超过 {MAX_INSTRUCTION_CHARS} 字符，未写入；请拆分或精简。"
+        )
+    if instruction_type not in ("instruction", "wait_user", "stop"):
+        raise ToolError("指令类型必须是 instruction、wait_user 或 stop。")
+    if reply_to is not None and (
+        not isinstance(reply_to, str) or not reply_to.strip()
+    ):
+        raise ToolError("--reply-to 必须是非空字符串。")
+    if (
+        isinstance(expires_hours, bool)
+        or not isinstance(expires_hours, int)
+        or not MIN_EXPIRES_HOURS <= expires_hours <= MAX_EXPIRES_HOURS
+    ):
+        raise ToolError(
+            f"--expires-hours 必须是 {MIN_EXPIRES_HOURS}–{MAX_EXPIRES_HOURS} 的整数。"
+        )
+    current = _now_aware(now)
+    resolved_config = (
+        Path(config_path) if config_path is not None else resolve_config_path()
+    )
+    resolved_data = (
+        Path(data_dir).resolve()
+        if data_dir is not None
+        else resolve_data_dir(config_path=resolved_config)
+    )
+    _require_registered(resolved_data, project)
+    lock = _acquire_state_lock(resolved_data, project)
+    try:
+        project_dir = _ensure_project_storage(resolved_data, project)
+        instructions = project_dir / "instructions.jsonl"
+        try:
+            raw = instructions.read_bytes()
+        except OSError as exc:
+            detail = exc.strerror or type(exc).__name__
+            raise ToolError(f"无法读取指令文件：{detail}。本次未写入。") from None
+        existing_ids: set[str] = set()
+        for line in raw.split(b"\n"):
+            if not line.strip():
+                continue
+            try:
+                value = json.loads(line.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(value, dict) and isinstance(value.get("id"), str):
+                existing_ids.add(value["id"])
+        stamp = current.strftime("%Y%m%d-%H%M%S")
+        for _ in range(100):
+            ident = f"instr-{stamp}-{secrets.token_hex(3)}"
+            if ident not in existing_ids:
+                break
+        else:
+            raise ToolError("无法生成唯一指令 ID，本次未写入；请重试。")
+        entry: dict[str, Any] = {
+            "id": ident,
+            "type": instruction_type,
+            "text": text,
+            "ts": current.isoformat(),
+            "expires_at": (
+                current + dt.timedelta(hours=expires_hours)
+            ).isoformat(),
+        }
+        if reply_to is not None:
+            entry["reply_to"] = reply_to
+        payload = (
+            json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n"
+        ).encode("utf-8")
+        prefix = b"" if not raw or raw.endswith(b"\n") else b"\n"
+        try:
+            with instructions.open("ab") as handle:
+                handle.write(prefix + payload)
+                handle.flush()
+        except OSError as exc:
+            detail = exc.strerror or type(exc).__name__
+            raise ToolError(f"无法写入指令文件：{detail}。本次指令未写入。") from None
+    finally:
+        lock.release()
+
+    wake_attempted = False
+    wake_warning: str | None = None
+    try:
+        wake_command = _read_wake_command_tolerant(resolved_config)
+    except ConfigError as exc:
+        wake_command = None
+        wake_warning = f"{exc} 指令已写入，但跳过唤醒。"
+    if wake_command is not None:
+        wake_attempted = True
+        wake_warning = _run_wake_command(wake_command)
+    if wake_warning is not None:
+        print(f"[agent-notify] 警告：{wake_warning}", file=sys.stderr)
+    return {
+        "id": ident,
+        "path": str(instructions),
+        "type": instruction_type,
+        "expires_at": entry["expires_at"],
+        "wake_attempted": wake_attempted,
+        "wake_warning": wake_warning,
+    }
+
+
 _waiter_guard = threading.Lock()
 _active_waiters: set[str] = set()
 
@@ -1140,6 +1960,7 @@ def execute_wait_instruction(
     else:
         resolved_data_dir = Path(data_dir).expanduser().resolve()
     project_dir = resolved_data_dir / project
+    _require_registered(resolved_data_dir, project)
     _ensure_directory(resolved_data_dir, "数据目录")
     _ensure_directory(project_dir, "项目数据目录")
 
@@ -1400,6 +2221,51 @@ def create_channel(config: Mapping[str, Any]) -> Channel:
     return factory(config)
 
 
+def probe_smtp_login(
+    config: Mapping[str, Any],
+) -> tuple[str, str] | None:
+    """doctor 专用：只连接并登录，不发送任何邮件；返回 (类别, 脱敏原因) 或 None。"""
+
+    email_config = EmailConfig.from_mapping(config)
+    context = ssl.create_default_context()
+    try:
+        if email_config.smtp_security == "ssl":
+            with smtplib.SMTP_SSL(
+                host=email_config.smtp_host,
+                port=email_config.smtp_port,
+                timeout=SMTP_TIMEOUT_SECONDS,
+                context=context,
+            ) as smtp:
+                smtp.ehlo()
+                smtp.login(email_config.username, email_config.password)
+        elif email_config.smtp_security == "starttls":
+            with smtplib.SMTP(
+                host=email_config.smtp_host,
+                port=email_config.smtp_port,
+                timeout=SMTP_TIMEOUT_SECONDS,
+            ) as smtp:
+                smtp.ehlo()
+                smtp.starttls(context=context)
+                smtp.ehlo()
+                smtp.login(email_config.username, email_config.password)
+        else:
+            with smtplib.SMTP(
+                host=email_config.smtp_host,
+                port=email_config.smtp_port,
+                timeout=SMTP_TIMEOUT_SECONDS,
+            ) as smtp:
+                smtp.ehlo()
+                smtp.login(email_config.username, email_config.password)
+    except Exception as exc:
+        detail = _describe_exception(exc, email_config)
+        if isinstance(exc, smtplib.SMTPAuthenticationError) or (
+            "authentication" in detail.lower()
+        ):
+            return ("auth", detail)
+        return ("connection", detail)
+    return None
+
+
 # ---------------------------------------------------------------------------
 # 失败日志与工具执行
 
@@ -1452,6 +2318,9 @@ def execute_notify(
         resolved_data_dir = Path(data_dir).expanduser().resolve()
 
     project = notification.project
+    if project is not None:
+        # 必须在建目录、限流状态与 SMTP 之前完成登记检查。
+        _require_registered(resolved_data_dir, project)
     key = _rate_limit_key(project, notification.task, notification.status)
     now_epoch = clock.timestamp()
     state_path = (
@@ -1558,12 +2427,484 @@ def execute_notify(
             f" {FAILURE_LOG_FILENAME}。{archive_note}"
         ) from None
 
+    result_note = ""
+    if project is not None and log_path is not None:
+        try:
+            result_lock = _acquire_state_lock(resolved_data_dir, project)
+            try:
+                _log_block(
+                    log_path,
+                    "通知结果",
+                    [
+                        f"通知编号：{notification_id}",
+                        "结果：发送成功（SMTP 服务器已接受，不保证已到达收件箱）",
+                    ],
+                    _now_aware(now),
+                )
+            finally:
+                result_lock.release()
+        except Exception as archive_exc:
+            # 邮件已经被服务器接受，不能因结果归档失败而声称发送失败。
+            result_note = (
+                "；项目日志追加发送成功记录失败："
+                f"{type(archive_exc).__name__}"
+            )
     return (
         "发送成功。收件人："
         + "、".join(result.recipients)
         + f"；标题：{result.subject}"
         + f"；通知编号：{notification_id}"
+        + result_note
     )
+
+
+# ---------------------------------------------------------------------------
+# v0.3.0 doctor 与 CLI
+
+
+def run_doctor(
+    *, config_path: str | os.PathLike[str] | None = None, no_network: bool = False
+) -> tuple[int, str]:
+    """只读自检；不创建目录/锁文件，不发送邮件；返回 (退出码, 报告文本)。"""
+
+    config_file = (
+        Path(config_path) if config_path is not None else resolve_config_path()
+    )
+    lines: list[str] = ["Agent Notify 自检（只读，不发送邮件）"]
+    failed = False
+
+    if sys.version_info >= (3, 10):
+        lines.append(
+            f"[通过] Python 版本：{sys.version_info.major}.{sys.version_info.minor}."
+            f"{sys.version_info.micro}（要求 3.10+）"
+        )
+    else:
+        failed = True
+        lines.append(
+            f"[失败] Python 版本：{sys.version_info.major}.{sys.version_info.minor}."
+            f"{sys.version_info.micro}（要求 3.10+）"
+        )
+
+    config: dict[str, Any] | None = None
+    config_error: str | None = None
+    try:
+        config = load_config(config_file)
+    except ConfigError as exc:
+        config_error = str(exc)
+        failed = True
+        lines.append(f"[失败] 配置文件 {config_file}：{config_error}")
+        lines.append("[提示] 请检查配置是否存在、JSON 格式与字段名；错误信息不回显字段值。")
+    else:
+        lines.append(f"[通过] 配置文件：{config_file}（JSON 与字段校验通过）")
+
+    if no_network:
+        lines.append("[跳过] SMTP 登录：--no-network 指定跳过联网检查（不影响退出码）。")
+    elif config is None:
+        lines.append("[跳过] SMTP 登录：配置校验失败，无法测试。")
+    else:
+        probe = probe_smtp_login(config)
+        if probe is None:
+            lines.append("[通过] SMTP 登录：成功（只登录后退出，未发送邮件）。")
+        else:
+            category, detail = probe
+            failed = True
+            if category == "auth":
+                hint = (
+                    "认证失败：请检查 username/password；Gmail 需使用应用专用密码。"
+                )
+            else:
+                hint = (
+                    "连接或登录失败：请检查 smtp_host、smtp_port、smtp_security 与网络。"
+                )
+            lines.append(f"[失败] SMTP 登录：{hint} 原因：{detail}")
+
+    data_dir: Path | None = None
+    data_dir_error: str | None = None
+    try:
+        data_dir = resolve_data_dir(config_path=config_file)
+    except ConfigError as exc:
+        data_dir_error = str(exc)
+    if data_dir is None:
+        failed = True
+        lines.append(
+            f"[失败] 数据目录：无法解析（{data_dir_error or '配置错误'}）。"
+        )
+        lines.append("[跳过] 项目登记表：数据目录无法解析。")
+    elif not data_dir.is_dir():
+        failed = True
+        lines.append(
+            f"[失败] 数据目录不存在：{data_dir}。doctor 不会创建它；"
+            "请先运行 register 或启动一次 MCP server。"
+        )
+        lines.append("[跳过] 项目登记表：数据目录不存在。")
+    elif not os.access(data_dir, os.W_OK):
+        failed = True
+        lines.append(
+            f"[失败] 数据目录不可写：{data_dir}（仅 os.access 权限检查，未实际写入探测）。"
+        )
+    else:
+        lines.append(
+            f"[通过] 数据目录存在且可写（os.access 权限检查，未实际写入探测）：{data_dir}"
+        )
+        try:
+            registry = _read_registry_file(data_dir)
+        except ToolError as exc:
+            failed = True
+            lines.append(f"[失败] 项目登记表：{exc}")
+        else:
+            if registry is None:
+                lines.append(
+                    "[通过] 项目登记表：尚无 projects.json；"
+                    "首次写入路径将按 v0.3 规则补登记已有项目目录。"
+                )
+            else:
+                missing_dirs = [
+                    entry["project"]
+                    for entry in registry["projects"]
+                    if not (data_dir / entry["project"]).is_dir()
+                ]
+                if missing_dirs:
+                    failed = True
+                    lines.append(
+                        "[失败] 项目登记表：以下已登记项目的数据目录缺失："
+                        + "、".join(missing_dirs)
+                        + "。"
+                    )
+                else:
+                    lines.append(
+                        f"[通过] 项目登记表：{len(registry['projects'])} 个已登记项目，"
+                        "数据目录齐全。"
+                    )
+
+    lines.append(
+        "[提醒] wait_instruction 默认等待 240 秒，请确认 MCP 客户端工具超时 >600 秒；"
+        "DeepSeek Harness 可设置 toolCallTimeoutMs: 660000"
+        "（本项只提醒，不探测客户端配置）。"
+    )
+    tools_ok = (
+        isinstance(TOOL_DEFINITION, Mapping)
+        and TOOL_DEFINITION.get("name") == "notify"
+        and isinstance(WAIT_TOOL_DEFINITION, Mapping)
+        and WAIT_TOOL_DEFINITION.get("name") == "wait_instruction"
+    )
+    if tools_ok:
+        lines.append(
+            f"[通过] 版本与工具：Agent Notify {__version__}；工具：notify、wait_instruction。"
+        )
+    else:
+        failed = True
+        lines.append("[失败] 版本与工具：工具定义不完整。")
+    lines.append("结论：" + ("自检发现失败项，请按提示处理。" if failed else "自检通过。"))
+    return (1 if failed else 0), "\n".join(lines)
+
+
+def _format_list(rows: list[dict[str, Any]]) -> str:
+    if not rows:
+        return "尚无已登记项目。"
+    lines = [f"已登记项目（{len(rows)} 个）："]
+    for row in rows:
+        path_text = row["path"] if row["path"] is not None else "未绑定"
+        if row["error"] is not None:
+            detail = f"待处理总数：错误（{row['error']}）"
+        else:
+            stats = row["stats"]
+            detail = f"待处理总数：{stats['total']}"
+            last = stats["last_notification"]
+            recent_text = (
+                f"{last['time']}（{last['status']}）" if last is not None else "无"
+            )
+            detail += f"；最近通知：{recent_text}"
+        lines.append(
+            f"- {row['project']} | 绑定路径：{path_text} | "
+            f"登记时间：{row['registered_at']} | {detail}"
+        )
+    return "\n".join(lines)
+
+
+def _status_detail_lines(row: dict[str, Any]) -> list[str]:
+    lines = [
+        f"项目：{row['project']}",
+        f"绑定路径：{row['path'] if row['path'] is not None else '未绑定'}",
+        f"登记时间：{row['registered_at']}",
+    ]
+    if row["error"] is not None:
+        lines.append(f"状态：错误（{row['error']}）")
+        return lines
+    stats = row["stats"]
+    pending_text = "无"
+    if stats["pending_ids"]:
+        pending_text = (
+            f"{stats['pending_count']}（" + "、".join(stats["pending_ids"]) + "）"
+        )
+    last = stats["last_notification"]
+    last_text = (
+        f"{last['time']}（状态：{last['status']}）"
+        if last is not None
+        else "无"
+    )
+    lines.extend(
+        [
+            f"待领取指令数：{stats['waiting']}",
+            f"pending 未 ack：{pending_text}",
+            f"待处理总数：{stats['total']}",
+            f"等待者：{'有' if stats['waiter_active'] else '无'}",
+            f"最近通知：{last_text}",
+        ]
+    )
+    lines.append("最近 5 条日志记录（最新在前）：")
+    if not stats["recent"]:
+        lines.append("  无")
+    else:
+        for index, item in enumerate(stats["recent"], start=1):
+            summary = item["summary"] if item["summary"] else "（无摘要）"
+            lines.append(
+                f"  {index}. {item['time']} [{item['title']}] {summary}"
+            )
+    return lines
+
+
+def _format_status(rows: list[dict[str, Any]], project: str | None) -> str:
+    if project is None:
+        if not rows:
+            return "尚无已登记项目。"
+        lines = [f"已登记项目状态（{len(rows)} 个）："]
+        for row in rows:
+            if row["error"] is not None:
+                lines.append(
+                    f"- {row['project']} | 状态：错误（{row['error']}）"
+                )
+                continue
+            stats = row["stats"]
+            pending = (
+                "无"
+                if not stats["pending_ids"]
+                else f"{stats['pending_count']}（{'、'.join(stats['pending_ids'])}）"
+            )
+            last = stats["last_notification"]
+            last_text = (
+                f"{last['time']}（{last['status']}）"
+                if last is not None
+                else "无"
+            )
+            lines.append(
+                f"- {row['project']} | 待领取：{stats['waiting']} | "
+                f"pending：{pending} | 待处理总数：{stats['total']} | "
+                f"等待者：{'有' if stats['waiter_active'] else '无'} | "
+                f"最近通知：{last_text}"
+            )
+        return "\n".join(lines)
+    if not rows:
+        return ""
+    return "\n".join(_status_detail_lines(rows[0]))
+
+
+def _read_instruction_text_file(raw_path: str) -> str:
+    path = Path(raw_path).expanduser()
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            return handle.read()
+    except FileNotFoundError:
+        raise ToolError(f"无法读取 --text-file：文件不存在（{path}）。") from None
+    except UnicodeDecodeError:
+        raise ToolError(f"无法读取 --text-file：{path} 不是有效 UTF-8 文本。") from None
+    except OSError as exc:
+        detail = exc.strerror or type(exc).__name__
+        raise ToolError(f"无法读取 --text-file（{path}）：{detail}。") from None
+
+
+def _expires_hours_argument(value: str) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError("必须是整数小时") from None
+    if not MIN_EXPIRES_HOURS <= parsed <= MAX_EXPIRES_HOURS:
+        raise argparse.ArgumentTypeError(
+            f"必须在 {MIN_EXPIRES_HOURS} 到 {MAX_EXPIRES_HOURS} 之间"
+        )
+    return parsed
+
+
+def build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="agent_notify.py",
+        description=(
+            "Agent Notify：MCP stdio server（无子命令时启动）与本地管理 CLI。"
+        ),
+    )
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    register = sub.add_parser("register", help="登记项目（可绑定项目目录）")
+    register.add_argument("project", help="项目标识（小写字母、数字、_、-）")
+    register.add_argument("--path", help="可选：项目目录；向其中 AGENTS.md 追加协议片段")
+
+    unregister = sub.add_parser("unregister", help="从登记表移除项目（不删数据）")
+    unregister.add_argument("project", help="项目标识")
+
+    sub.add_parser("list", help="只读列出已登记项目")
+
+    instruct = sub.add_parser("instruct", help="向已登记项目写入负责人指令")
+    instruct.add_argument("project", help="项目标识")
+    body = instruct.add_mutually_exclusive_group(required=True)
+    body.add_argument("--text", help="指令正文（与 --text-file 二选一）")
+    body.add_argument("--text-file", help="从 UTF-8 文本文件读取指令正文")
+    instruct.add_argument(
+        "--type",
+        choices=("instruction", "wait_user", "stop"),
+        default="instruction",
+        help="指令类型（默认 instruction）",
+    )
+    instruct.add_argument("--reply-to", help="可选：关联的通知编号等")
+    instruct.add_argument(
+        "--expires-hours",
+        type=_expires_hours_argument,
+        default=24,
+        metavar="N",
+        help=f"过期小时数（{MIN_EXPIRES_HOURS}–{MAX_EXPIRES_HOURS}，默认 24）",
+    )
+
+    status = sub.add_parser("status", help="只读查看项目状态与最近日志")
+    status.add_argument("project", nargs="?", help="可选：只查看指定项目")
+
+    notify = sub.add_parser("notify", help="命令行发送通知（等价于 MCP notify）")
+    notify.add_argument("--task", required=True, help="任务名（必填）")
+    notify.add_argument("--status", required=True, choices=VALID_STATUSES, help="状态（必填）")
+    notify.add_argument("--summary", required=True, help="摘要（必填）")
+    notify.add_argument("--project", help="已登记的项目标识")
+    notify.add_argument("--source", help="来源项目 / agent")
+    notify.add_argument("--details", help="测试结果、提交号等")
+    notify.add_argument("--risk", help="未完成项与风险")
+    notify.add_argument(
+        "--next", "--next-step", dest="next_step", help="下一步建议"
+    )
+
+    wait = sub.add_parser("wait", help="等待项目指令（输出与 MCP 工具一致）")
+    wait.add_argument("project", help="已登记的项目标识")
+    wait.add_argument(
+        "--timeout",
+        "--timeout-seconds",
+        dest="timeout_seconds",
+        type=int,
+        default=240,
+        help="等待秒数（默认 240，最大 600）",
+    )
+    wait.add_argument("--ack-id", help="确认已执行完的指令 ID")
+
+    doctor = sub.add_parser("doctor", help="只读自检（默认会测试 SMTP 登录）")
+    doctor.add_argument(
+        "--no-network", action="store_true", help="跳过 SMTP 联网检查"
+    )
+    return parser
+
+
+def _dispatch_cli(args: argparse.Namespace) -> tuple[int, str]:
+    command = args.command
+    if command == "instruct":
+        if args.text_file is not None:
+            text = _read_instruction_text_file(args.text_file)
+        else:
+            text = args.text
+        result = execute_instruct(
+            args.project,
+            text,
+            instruction_type=args.type,
+            reply_to=args.reply_to,
+            expires_hours=args.expires_hours,
+        )
+        if result["wake_attempted"]:
+            wake_text = (
+                "已执行（失败详情见 stderr）"
+                if result["wake_warning"] is not None
+                else "已执行成功"
+            )
+        elif result["wake_warning"] is not None:
+            wake_text = "已跳过（配置警告见 stderr）"
+        else:
+            wake_text = "未启用（wake_command 未配置或为空）"
+        return 0, "\n".join(
+            [
+                "指令已写入。",
+                f"指令 ID：{result['id']}",
+                f"写入位置：{result['path']}",
+                f"类型：{result['type']}",
+                f"过期时间：{result['expires_at']}",
+                f"唤醒命令：{wake_text}",
+            ]
+        )
+
+    if command == "doctor":
+        return run_doctor(no_network=args.no_network)
+
+    if command == "notify":
+        notify_arguments: dict[str, Any] = {
+            "task": args.task,
+            "status": args.status,
+            "summary": args.summary,
+        }
+        for name in ("project", "source", "details", "risk"):
+            value = getattr(args, name)
+            if value is not None:
+                notify_arguments[name] = value
+        if args.next_step is not None:
+            notify_arguments["next"] = args.next_step
+        try:
+            return 0, execute_notify(notify_arguments)
+        except ValidationError as exc:
+            raise CliUsageError(str(exc)) from None
+
+    if command == "wait":
+        wait_arguments: dict[str, Any] = {
+            "project": args.project,
+            "timeout_seconds": args.timeout_seconds,
+        }
+        if args.ack_id is not None:
+            wait_arguments["ack_id"] = args.ack_id
+        try:
+            output = execute_wait_instruction(wait_arguments)
+        except ValidationError as exc:
+            raise CliUsageError(str(exc)) from None
+        return 0, output or ""
+
+    config_file = resolve_config_path()
+    data_dir = resolve_data_dir(config_path=config_file)
+    if command == "register":
+        result = register_project(args.project, args.path, data_dir=data_dir)
+        entry = result["entry"]
+        status_word = "已登记" if result["created"] else "已登记（幂等成功）"
+        lines = [
+            f"{status_word}：{entry['project']}",
+            f"绑定路径：{entry['path'] if entry['path'] is not None else '未绑定'}",
+            f"登记时间：{entry['registered_at']}",
+            f"数据目录：{data_dir / entry['project']}",
+            "指令文件：instructions.jsonl 已就绪（未清空已有内容）。",
+        ]
+        if result["path_changed"]:
+            lines.append("已为既有项目补充绑定路径。")
+        if entry["path"] is not None:
+            agents_path = Path(entry["path"]) / AGENTS_FILENAME
+            if result["protocol_written"]:
+                lines.append(f"已向 {agents_path} 追加协作协议片段。")
+            else:
+                lines.append(f"{agents_path} 已含协议标记，未重复写入。")
+        return 0, "\n".join(lines)
+
+    if command == "unregister":
+        unregister_project(args.project, data_dir=data_dir)
+        return 0, (
+            f"已从登记表移除项目：{args.project}。\n"
+            "未删除项目数据目录，也未删除项目 AGENTS.md 中的协议片段。"
+        )
+
+    if command == "list":
+        rows = list_projects(data_dir)
+        return (1 if any(row["error"] is not None for row in rows) else 0), _format_list(
+            rows
+        )
+
+    if command == "status":
+        rows, had_error = status_projects(data_dir, args.project)
+        return (1 if had_error else 0), _format_status(rows, args.project)
+
+    raise ToolError(f"未知命令：{command}。")
 
 
 # ---------------------------------------------------------------------------
@@ -1930,7 +3271,19 @@ def serve(stdin: BinaryIO, stdout: BinaryIO) -> int:
             send(handle_line(raw))
 
 
-def main() -> int:
+def _run_server_mode() -> int:
+    try:
+        data_dir = resolve_data_dir(config_path=resolve_config_path())
+        _reconcile_registry_at_startup(data_dir)
+    except Exception as exc:
+        # 补登记失败只警告；标准输出留给 MCP 协议。
+        try:
+            sys.stderr.write(
+                f"[agent-notify] 启动补登记跳过（{type(exc).__name__}）。\n"
+            )
+            sys.stderr.flush()
+        except Exception:
+            pass
     try:
         return serve(sys.stdin.buffer, sys.stdout.buffer)
     except BrokenPipeError:
@@ -1945,6 +3298,36 @@ def main() -> int:
         except Exception:
             pass
         return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if not arguments:
+        return _run_server_mode()
+    parser = build_cli_parser()
+    try:
+        parsed = parser.parse_args(arguments)
+    except SystemExit as exc:
+        if isinstance(exc.code, int):
+            return exc.code
+        return 0 if exc.code is None else 1
+    try:
+        exit_code, output = _dispatch_cli(parsed)
+    except CliUsageError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    except ToolError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        print("[agent-notify] 已取消。", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"[agent-notify] 内部错误（{type(exc).__name__}）。", file=sys.stderr)
+        return 1
+    if output:
+        print(output)
+    return exit_code
 
 
 if __name__ == "__main__":
