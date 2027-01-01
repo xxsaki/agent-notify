@@ -1,5 +1,7 @@
 # Agent Notify
 
+中文 | [English](README.en.md)
+
 Agent Notify 是一个本地 MCP server：当 AI agent 完成任务、卡住、失败或需要人确认时，通过已配置的邮件通道主动把结果通知到外部收件人，不用等人传话。
 
 当前版本为 **0.2.0**。它提供两个工具：
@@ -326,7 +328,6 @@ python -m unittest discover -s tests -v
 - 没有图形界面、通知队列、失败补发、邮件已读确认或跨机器同步。
 - `wait_instruction` 的指令来自本地文件，不是远程推送；同一项目同时只允许一个等待者；超时不会自动重试或续等。
 - `notify` 的 5 分钟限流按本地状态文件计算，不跨机器共享；没有 `project` 的调用也受限流约束。
-- README 仅提供中文版本。
 
 ## 许可证
 
