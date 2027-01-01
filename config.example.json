@@ -1,0 +1,10 @@
+{
+  "channel": "email",
+  "smtp_host": "smtp.gmail.com",
+  "smtp_port": 465,
+  "smtp_security": "ssl",
+  "username": "your-address@gmail.com",
+  "password": "your-app-password",
+  "from": "your-address@gmail.com",
+  "to": ["recipient@example.com"]
+}
