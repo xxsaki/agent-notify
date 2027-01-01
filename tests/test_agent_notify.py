@@ -1,4 +1,4 @@
-"""Agent Notify v0.3.0 的单元测试、CLI 与协议集成测试。
+"""Agent Notify v0.3.1 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -102,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.3.0")
+        self.assertEqual(an.__version__, "0.3.1")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -983,7 +983,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.3.0"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.3.1"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1244,7 +1244,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.3.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.3.1")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -2145,6 +2145,7 @@ class V03CliTests(TemporaryProjectMixin):
             "unregister",
             "list",
             "status",
+            "setup",
             "doctor",
             "instruct",
             "notify",
@@ -3390,7 +3391,7 @@ class V03DoctorCoverageTests(TemporaryProjectMixin):
             )
         self.assertEqual(code, 1, report)
         self.assertIn("[失败] Python 版本", report)
-        for marker in ("240", "600", "660000", "notify", "wait_instruction", "0.3.0"):
+        for marker in ("240", "600", "660000", "notify", "wait_instruction", "0.3.1"):
             self.assertIn(marker, report)
 
     def test_doctor_no_network_and_failed_config_skip_smtp_without_probe(self) -> None:
@@ -3592,6 +3593,357 @@ class V03WakeCoverageTests(TemporaryProjectMixin):
                     config_path=self.config_path, now=FIXED_TIME,
                 )
         run.assert_not_called()
+
+
+SETUP_PROBE_SUCCESS = object()
+
+
+class V031SetupTests(TemporaryProjectMixin):
+    def setUp(self) -> None:
+        super().setUp()
+        self._setup_config_env = mock.patch.dict(
+            os.environ, {an.CONFIG_ENV: str(self.config_path)}
+        )
+        self._setup_config_env.start()
+        self.addCleanup(self._setup_config_env.stop)
+
+    def invoke_setup(
+        self,
+        inputs: list[str],
+        passwords: list[str],
+        *,
+        probe_result: object = SETUP_PROBE_SUCCESS,
+        config_path: Path | None = None,
+        use_main: bool = False,
+    ) -> tuple[int, str, str, mock.Mock, mock.Mock, mock.Mock]:
+        probe_value = None if probe_result is SETUP_PROBE_SUCCESS else probe_result
+        stdout, stderr = io.StringIO(), io.StringIO()
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = True
+        with (
+            mock.patch.object(an.sys, "stdin", fake_stdin),
+            mock.patch("builtins.input", side_effect=list(inputs)) as input_mock,
+            mock.patch.object(
+                an.getpass, "getpass", side_effect=list(passwords)
+            ) as password_mock,
+            mock.patch.object(
+                an, "probe_smtp_login", return_value=probe_value
+            ) as probe_mock,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            if use_main:
+                code = an.main(["setup"])
+                report = ""
+            else:
+                code, report = an.run_setup(
+                    config_path=config_path or self.config_path
+                )
+        text = stdout.getvalue()
+        if report:
+            if text and not text.endswith("\n"):
+                text += "\n"
+            text += report
+        return code, text, stderr.getvalue(), input_mock, password_mock, probe_mock
+
+    def test_setup_main_writes_defaults_prompts_hidden_and_probes_smtp(self) -> None:
+        code, stdout, stderr, input_mock, password_mock, probe_mock = self.invoke_setup(
+            [
+                "alice@example.com",
+                "one@example.com, two@example.com",
+                "",
+                "",
+                "",
+                "",
+            ],
+            [SECRET_PASSWORD],
+            use_main=True,
+        )
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertEqual(stderr, "")
+        self.assertIn("配置已写入", stdout)
+        self.assertIn("SMTP 登录测试：通过", stdout)
+        self.assertIn("只登录后退出，未发送邮件", stdout)
+        self.assertNotIn(SECRET_PASSWORD, stdout + stderr)
+        self.assertEqual(input_mock.call_count, 6)
+        password_mock.assert_called_once()
+        probe_mock.assert_called_once()
+        self.assertEqual(
+            json.loads(self.config_path.read_text(encoding="utf-8")),
+            {
+                "channel": "email",
+                "smtp_host": "smtp.gmail.com",
+                "smtp_port": 465,
+                "smtp_security": "ssl",
+                "username": "alice@example.com",
+                "password": SECRET_PASSWORD,
+                "from": "alice@example.com",
+                "to": ["one@example.com", "two@example.com"],
+                "data_dir": "~/agent-notify-data",
+                "wake_command": [],
+            },
+        )
+        self.assertEqual(
+            probe_mock.call_args.args[0]["password"], SECRET_PASSWORD
+        )
+        self.assertFalse((self.tmp / "notify-failures.log").exists())
+        self.assertEqual(list(self.tmp.glob(".config.json.*.tmp")), [])
+        if os.name != "nt":
+            self.assertEqual(self.config_path.stat().st_mode & 0o077, 0)
+
+    def test_setup_allows_custom_smtp_recipients_and_data_dir(self) -> None:
+        data_dir = str(self.tmp / "custom-data")
+        code, stdout, stderr, _, _, probe_mock = self.invoke_setup(
+            [
+                "sender@example.com",
+                "first@example.com, second@example.com",
+                data_dir,
+                "smtp.example.com",
+                "587",
+                "STARTTLS",
+            ],
+            ["custom-app-password-SECRET"],
+        )
+        self.assertEqual(code, 0, stdout + stderr)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["smtp_host"], "smtp.example.com")
+        self.assertEqual(saved["smtp_port"], 587)
+        self.assertEqual(saved["smtp_security"], "starttls")
+        self.assertEqual(saved["to"], ["first@example.com", "second@example.com"])
+        self.assertEqual(saved["data_dir"], data_dir)
+        self.assertEqual(saved["username"], "sender@example.com")
+        self.assertEqual(saved["from"], "sender@example.com")
+        self.assertEqual(saved["password"], "custom-app-password-SECRET")
+        probe_mock.assert_called_once()
+
+    def test_setup_existing_config_decline_never_modifies_or_prompts_for_password(self) -> None:
+        for answer in ("n", "", "no"):
+            with self.subTest(answer=answer):
+                self.write_config(base_config())
+                before = self.config_path.read_bytes()
+                code, stdout, stderr, input_mock, password_mock, probe_mock = (
+                    self.invoke_setup([answer], [])
+                )
+                self.assertEqual(code, 0, stdout + stderr)
+                self.assertIn("未覆盖", stdout)
+                self.assertEqual(self.config_path.read_bytes(), before)
+                self.assertEqual(input_mock.call_count, 1)
+                password_mock.assert_not_called()
+                probe_mock.assert_not_called()
+                self.assertEqual(list(self.tmp.glob(".config.json.*.tmp")), [])
+
+    def test_setup_overwrite_requires_yes_and_creates_no_password_backup(self) -> None:
+        old = base_config()
+        old["password"] = SECRET_PASSWORD
+        self.write_config(old)
+        new_password = "new-app-password-SECRET-123"
+        code, stdout, stderr, _, _, _ = self.invoke_setup(
+            [
+                "yes",
+                "new@example.com",
+                "recipient@example.com",
+                "",
+                "",
+                "587",
+                "starttls",
+            ],
+            [new_password],
+        )
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertNotIn(SECRET_PASSWORD, stdout + stderr)
+        self.assertNotIn(new_password, stdout + stderr)
+        saved_text = self.config_path.read_text(encoding="utf-8")
+        saved = json.loads(saved_text)
+        self.assertEqual(saved["username"], "new@example.com")
+        self.assertEqual(saved["password"], new_password)
+        self.assertEqual(saved["smtp_host"], "smtp.gmail.com")
+        self.assertEqual(saved["smtp_port"], 587)
+        self.assertEqual(saved["smtp_security"], "starttls")
+        self.assertNotIn(SECRET_PASSWORD, saved_text)
+        self.assertEqual(sorted(path.name for path in self.tmp.iterdir()), ["config.json"])
+
+    def test_setup_reprompts_invalid_fields_until_valid(self) -> None:
+        inputs = [
+            "bad",
+            "still-bad@",
+            "valid@example.com",
+            "no-at",
+            "a@b.com,",
+            "a@b.com, c@d.com",
+            "",
+            "bad host",
+            "smtp.example.com",
+            "0",
+            "65536",
+            "abc",
+            "587",
+            "tls",
+            "starttls",
+        ]
+        code, stdout, stderr, input_mock, password_mock, _ = self.invoke_setup(
+            inputs, ["", "   ", SECRET_PASSWORD]
+        )
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertEqual(input_mock.call_count, 15)
+        self.assertEqual(password_mock.call_count, 3)
+        self.assertIn("发信邮箱格式无效", stdout)
+        self.assertIn("应用专用密码不能为空", stdout)
+        self.assertIn("收件人邮箱格式无效", stdout)
+        self.assertIn("SMTP 主机不能为空", stdout)
+        self.assertIn("SMTP 端口必须是", stdout)
+        self.assertIn("SMTP 安全模式必须是", stdout)
+        self.assertNotIn(SECRET_PASSWORD, stdout + stderr)
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["smtp_host"], "smtp.example.com")
+        self.assertEqual(saved["smtp_port"], 587)
+        self.assertEqual(saved["smtp_security"], "starttls")
+        self.assertEqual(saved["to"], ["a@b.com", "c@d.com"])
+
+    def test_setup_refuses_noninteractive_password_input_without_echo_or_write(self) -> None:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        fake_stdin = mock.Mock()
+        fake_stdin.isatty.return_value = False
+        with (
+            mock.patch.object(an.sys, "stdin", fake_stdin),
+            mock.patch("builtins.input") as input_mock,
+            mock.patch.object(an.getpass, "getpass") as password_mock,
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            with self.assertRaises(an.ToolError) as caught:
+                an.run_setup(config_path=self.config_path)
+        message = str(caught.exception)
+        self.assertIn("不是交互式终端", message)
+        self.assertIn("配置未写入", message)
+        input_mock.assert_not_called()
+        password_mock.assert_not_called()
+        self.assertFalse(self.config_path.exists())
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertNotIn(SECRET_PASSWORD, stdout.getvalue() + stderr.getvalue())
+
+    def test_setup_auth_failure_keeps_config_redacts_secrets_and_hints_2fa(self) -> None:
+        raw_detail = (
+            f"login failed password={SECRET_PASSWORD} user={SECRET_USERNAME} "
+            "Authentication failed"
+        )
+        code, stdout, stderr, _, _, _ = self.invoke_setup(
+            [
+                SECRET_USERNAME,
+                "recipient@example.com",
+                "",
+                "",
+                "",
+                "",
+            ],
+            [SECRET_PASSWORD],
+            probe_result=("auth", raw_detail),
+        )
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("配置已保留", stdout)
+        self.assertIn("认证失败", stdout)
+        self.assertIn("应用专用密码", stdout)
+        self.assertIn("两步验证", stdout)
+        self.assertNotIn(SECRET_PASSWORD, stdout + stderr)
+        self.assertNotIn(SECRET_USERNAME, stdout + stderr)
+        self.assertTrue(self.config_path.is_file())
+        saved = json.loads(self.config_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["password"], SECRET_PASSWORD)
+        self.assertFalse((self.tmp / "notify-failures.log").exists())
+
+    def test_setup_connection_failure_keeps_config_and_reports_connection_hint(self) -> None:
+        config_path = self.tmp / "connection-config.json"
+        code, stdout, stderr, _, _, _ = self.invoke_setup(
+            [
+                "sender@example.com",
+                "recipient@example.com",
+                "",
+                "smtp.example.com",
+                "2525",
+                "ssl",
+            ],
+            [SECRET_PASSWORD],
+            probe_result=("connection", "timed out"),
+            config_path=config_path,
+        )
+        self.assertEqual(code, 1, stdout + stderr)
+        self.assertIn("配置已保留", stdout)
+        self.assertIn("连接或登录失败", stdout)
+        self.assertIn("两步验证", stdout)
+        self.assertEqual(
+            json.loads(config_path.read_text(encoding="utf-8"))["smtp_port"], 2525
+        )
+
+    def test_setup_atomic_write_failure_keeps_old_config_and_cleans_temp(self) -> None:
+        old = base_config()
+        old["password"] = SECRET_PASSWORD
+        self.write_config(old)
+        before = self.config_path.read_bytes()
+        new_password = "new-password-must-not-leak-SECRET"
+        with mock.patch.object(
+            an.os, "replace", side_effect=OSError(28, "No space left on device")
+        ):
+            with self.assertRaises(an.ToolError) as caught:
+                self.invoke_setup(
+                    [
+                        "y",
+                        "new@example.com",
+                        "recipient@example.com",
+                        "",
+                        "",
+                        "",
+                        "",
+                    ],
+                    [new_password],
+                )
+        message = str(caught.exception)
+        self.assertIn("无法写入配置文件", message)
+        self.assertNotIn(new_password, message)
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertEqual(list(self.tmp.glob(".config.json.*.tmp")), [])
+
+    def test_setup_interrupt_during_atomic_write_cleans_temp_and_keeps_old_config(
+        self,
+    ) -> None:
+        old = base_config()
+        old["password"] = SECRET_PASSWORD
+        self.write_config(old)
+        before = self.config_path.read_bytes()
+        new_password = "new-password-must-not-leak-SECRET"
+        with mock.patch.object(an.os, "replace", side_effect=KeyboardInterrupt()):
+            with self.assertRaises(KeyboardInterrupt):
+                self.invoke_setup(
+                    [
+                        "y",
+                        "new@example.com",
+                        "recipient@example.com",
+                        "",
+                        "",
+                        "",
+                        "",
+                    ],
+                    [new_password],
+                )
+        self.assertEqual(self.config_path.read_bytes(), before)
+        self.assertEqual(list(self.tmp.glob(".config.json.*.tmp")), [])
+
+    def test_setup_ignores_permission_tightening_errors(self) -> None:
+        with mock.patch.object(
+            an.os, "chmod", side_effect=OSError("chmod not supported")
+        ):
+            code, stdout, stderr, _, _, _ = self.invoke_setup(
+                [
+                    "sender@example.com",
+                    "recipient@example.com",
+                    "",
+                    "",
+                    "",
+                    "",
+                ],
+                [SECRET_PASSWORD],
+            )
+        self.assertEqual(code, 0, stdout + stderr)
+        self.assertTrue(self.config_path.is_file())
+        self.assertIn("SMTP 登录测试：通过", stdout)
 
 
 if __name__ == "__main__":

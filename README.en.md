@@ -4,12 +4,12 @@
 
 Agent Notify is a local MCP server with a small local collaboration CLI. When an AI agent finishes a task, gets blocked, fails, or needs a decision, it can notify a recipient by email. A supervisor can also write a local instruction for an agent project, and the agent can wait for and acknowledge it.
 
-Current version: **0.3.0**. It exposes two MCP tools:
+Current version: **0.3.1**. It exposes two MCP tools:
 
 - `notify` — send an email notification; optionally attach it to a registered project, archive it, and get a notification ID back.
 - `wait_instruction` — wait for the next instruction of a registered project and acknowledge delivered instructions.
 
-Version 0.3.0 sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
+Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 adds the interactive `setup` configuration wizard. Version 0.3.1 sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
 
 ## Use cases
 
@@ -37,6 +37,24 @@ cd agent-notify
 
 ### 2. Create your local config
 
+#### Recommended: interactive setup
+
+Run this in an interactive terminal:
+
+```powershell
+python agent_notify.py setup
+```
+
+The wizard prompts for: sender address (also used as `username` and `from`), app password (hidden input), recipient addresses (separated by ASCII commas), data directory (Enter uses `~/agent-notify-data`), SMTP host (Enter uses `smtp.gmail.com`), SMTP port (Enter uses `465`), and security mode (`ssl` / `starttls` / `none`, Enter uses `ssl`).
+
+After writing the config, it runs the same kind of SMTP login check as `doctor`: log in and quit without sending mail (Gmail still counts this as a real login). It exits `0` if the check passes. On authentication or connection failure it exits `1` but keeps the config, so you can correct the problem and rerun `setup` or edit `config.json`. Normal output and errors never echo the app password.
+
+- If a config file already exists, the wizard asks before overwriting. Only `y` or `yes` continues; anything else, including Enter, cancels without changing the file. Overwriting rewrites the whole config, resets `wake_command` to `[]`, and creates no backup containing the password.
+- The write uses a temporary file in the same directory and an atomic replace; a failed write leaves the old config intact. Password entry requires an interactive terminal. If stdin is not a TTY (for example, because another program owns it), the wizard refuses to write the config so the password is not echoed visibly.
+- Config lookup still follows `AGENT_NOTIFY_CONFIG`, falling back to `config.json` next to the script. `setup` is a CLI-only subcommand: it does not appear in the MCP tool list and does not change tool parameters.
+
+#### Manual configuration
+
 The repository contains only a placeholder. Keep the real config local and never commit it:
 
 ```powershell
@@ -47,7 +65,7 @@ On macOS/Linux use `cp config.example.json config.json` instead. Edit `config.js
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `channel` | yes | Channel name; must be `email` in 0.3.0 |
+| `channel` | yes | Channel name; must be `email` in 0.3.1 |
 | `smtp_host` | yes | SMTP server, e.g. `smtp.gmail.com` |
 | `smtp_port` | yes | SMTP port, integer 1–65535 |
 | `smtp_security` | yes | `ssl`, `starttls`, or `none` |
@@ -87,7 +105,7 @@ Your normal Gmail password does not work for SMTP login. Use an app password:
 4. Copy the 16-character password, remove spaces, and place it in `config.json` as `password`. Google shows it once. Store it only in the local config — never in chat, the repo, or a notification.
 5. Gmail SMTP: `smtp_host` `smtp.gmail.com`, `smtp_port` `465`, `smtp_security` `ssl`; port `587` with `starttls` is also supported. `username` and `from` are the Gmail address.
 
-If no app-password entry exists, check 2-Step Verification and Google Workspace admin policies. Version 0.3.0 does not support OAuth sending; use a provider that permits SMTP app passwords instead. Revoke unused app passwords on the same account page.
+If no app-password entry exists, check 2-Step Verification and Google Workspace admin policies. Version 0.3.1 does not support OAuth sending; use a provider that permits SMTP app passwords instead. Revoke unused app passwords on the same account page.
 
 ### 4. Other mail providers
 
@@ -142,6 +160,9 @@ Normal results go to stdout; warnings and errors go to stderr. `--help` and subc
 Examples:
 
 ```powershell
+# Generate or overwrite the local config interactively (hidden password; login check only, no mail)
+python agent_notify.py setup
+
 # Register with an optional project directory (appends protocol text to AGENTS.md there)
 python agent_notify.py register my-project --path C:\work\my-project
 
@@ -158,7 +179,7 @@ python agent_notify.py instruct my-project --text "Run the tests first." --type 
 python agent_notify.py instruct my-project --text-file C:\notes\instruction.txt --expires-hours 24
 
 # CLI equivalent of the notify tool
-python agent_notify.py notify --project my-project --task "Tests" --status done --summary "All tests passed" --details "154 tests"
+python agent_notify.py notify --project my-project --task "Tests" --status done --summary "All tests passed" --details "165 tests"
 
 # Wait / acknowledge; stdout is the same compact JSON as the MCP tool text
 python agent_notify.py wait my-project --timeout 30
@@ -346,7 +367,7 @@ With nothing within the wait: `{"status":"timeout"}`. If the requested timeout w
 - A send failure appends one JSON line (`failed_at`, `subject`, `body`, scrubbed `reason`) to `notify-failures.log` next to the config, whether or not `project` was supplied. SMTP settings are never logged. A registered project also gets a failure result in its `log.md`. Parameter/config validation errors send nothing and write no failure log.
 - If the failure log cannot be written, the error reports both failures and that content was not preserved.
 - Rejected recipients count as failure. Success means the SMTP server accepted the message for all recipients, not that anyone received or read it.
-- No resend, queue, or auto-retry in 0.3.0. The five-minute rate limit is local, not distributed.
+- No resend, queue, or auto-retry in 0.3.1. The five-minute rate limit is local, not distributed.
 
 ## Security notes
 
@@ -370,11 +391,13 @@ python -m py_compile agent_notify.py
 python -m unittest discover -s tests -v
 ```
 
-Verified locally with `python` 3.12.4 and `py` 3.14.0. The suite contains **154** tests using mock SMTP and temporary data directories; no real mail is sent. Coverage includes parameters, subject/body and truncation, config/error handling, SSL/STARTTLS/none flows, failure logging, JSON-RPC/stdout purity, rate limiting and archives, instruction reading and ack, cancellation/EOF, file locks, and the 0.3.0 registry, backfill, read-only list/status/doctor, CLI exit codes, wake-command isolation, tool-schema snapshot, and concurrent registry/instruction/notification behavior.
+Verified locally with `python` 3.12.4 and `py` 3.14.0. The suite contains **165** tests using mock SMTP and temporary data directories; no real mail is sent. Coverage includes parameters, subject/body and truncation, config/error handling, SSL/STARTTLS/none flows, failure logging, JSON-RPC/stdout purity, rate limiting and archives, instruction reading and ack, cancellation/EOF, file locks, and the 0.3.0 registry, backfill, read-only list/status/doctor, CLI exit codes, wake-command isolation, tool-schema snapshot, and concurrent registry/instruction/notification behavior. The 0.3.1 tests cover the `setup` wizard: default and custom fields, hidden password input, existing-config confirmation and cancel, whole-file overwrite without a password backup, invalid-input retries, refusal on a non-interactive stdin, preserving the old config when a write fails or is interrupted, SMTP login success/auth failure/connection failure, error redaction, and tolerance when permission tightening fails (all with mock SMTP).
 
 ## Real-world measurements (recorded 2027-01-02)
 
 Measured on this Windows host in the +09:00 time zone. The CLI used Python 3.12.4; the test suite was also rerun with `py` (3.14.0). Real configuration, passwords, and recipient details stay on this machine and are not reproduced here.
+
+The v0.3.1 `setup` wizard is currently covered only by mock tests; it has not yet been run with a real SMTP configuration on this machine, so no real-world measurements are listed for it here.
 
 | Item | Result |
 |---|---|
@@ -426,7 +449,7 @@ Separately, the fixed `tools/list` `result` compact JSON (full schema for both t
 
 - Email latency is minute-scale and provider/network dependent; no real-time guarantee. SMTP acceptance does not mean delivery or reading.
 - Send failures are not retried or resent automatically; failed content is only logged.
-- Email channel only in 0.3.0; no ntfy, webhook, WeCom, or OAuth sending.
+- Email channel only in 0.3.1; no ntfy, webhook, WeCom, or OAuth sending.
 - No GUI, notification queue, resend, remote push, or cross-machine sync.
 - `wake_command` is only triggered explicitly by local CLI `instruct`; there is no resident watcher. Timed-out direct children are terminated, but descendants they spawn are not guaranteed to be stopped.
 - One waiter per project. Timeouts do not auto-retry; the caller decides whether to wait again.

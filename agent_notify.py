@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import getpass
 import json
 import os
 import re
@@ -27,7 +28,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.3.0"
+__version__ = "0.3.1"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"
@@ -45,6 +46,10 @@ CONFIG_FILENAME = "config.json"
 FAILURE_LOG_FILENAME = "notify-failures.log"
 DATA_DIR_ENV = "AGENT_NOTIFY_DATA_DIR"
 DEFAULT_DATA_DIR_NAME = "agent-notify-data"
+DEFAULT_SMTP_HOST = "smtp.gmail.com"
+DEFAULT_SMTP_PORT = 465
+DEFAULT_SMTP_SECURITY = "ssl"
+DEFAULT_CONFIG_DATA_DIR = "~/agent-notify-data"
 WAIT_DEFAULT_SECONDS = 240
 WAIT_MAX_SECONDS = 600
 STATE_LOCK_TIMEOUT_SECONDS = 5.0
@@ -2598,6 +2603,260 @@ def run_doctor(
     return (1 if failed else 0), "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# v0.3.1 setup 向导
+
+
+_BASIC_EMAIL_PATTERN = re.compile(r"^[^@\s]+@[^@\s]+$")
+
+
+def _is_basic_email(value: str) -> bool:
+    return _BASIC_EMAIL_PATTERN.fullmatch(value) is not None
+
+
+def _setup_write_prompt(prompt: str) -> None:
+    sys.stdout.write(prompt)
+    sys.stdout.flush()
+
+
+def _setup_read_line(prompt: str) -> str:
+    _setup_write_prompt(prompt)
+    try:
+        return input()
+    except EOFError:
+        raise ToolError("输入已结束，配置未写入。请重新运行 setup。") from None
+
+
+def _require_hidden_password_input() -> None:
+    try:
+        interactive = sys.stdin is not None and sys.stdin.isatty()
+    except (AttributeError, OSError):
+        interactive = False
+    if not interactive:
+        raise ToolError(
+            "当前输入不是交互式终端，无法隐藏输入应用专用密码，配置未写入。"
+            "请直接在终端运行 python agent_notify.py setup。"
+        )
+
+
+def _setup_read_password() -> str:
+    try:
+        return getpass.getpass("请输入应用专用密码（输入不回显）：")
+    except EOFError:
+        raise ToolError("输入已结束，配置未写入。请重新运行 setup。") from None
+
+
+def _setup_prompt_until_valid(prompt: str, normalize: Any, error: str) -> Any:
+    while True:
+        value = normalize(_setup_read_line(prompt))
+        if value is not None:
+            return value
+        print(error)
+
+
+def _normalize_setup_sender(raw: str) -> str | None:
+    value = raw.strip()
+    return value if _is_basic_email(value) else None
+
+
+def _normalize_setup_recipients(raw: str) -> list[str] | None:
+    recipients = [item.strip() for item in raw.split(",")]
+    if not recipients or any(not _is_basic_email(item) for item in recipients):
+        return None
+    return recipients
+
+
+def _normalize_setup_data_dir(raw: str) -> str | None:
+    value = raw.strip() or DEFAULT_CONFIG_DATA_DIR
+    if any(char in value for char in ("\r", "\n", "\x00")):
+        return None
+    return value
+
+
+def _normalize_setup_smtp_host(raw: str) -> str | None:
+    value = raw.strip() or DEFAULT_SMTP_HOST
+    if not value or any(char.isspace() or char in "\x00" for char in value):
+        return None
+    return value
+
+
+def _normalize_setup_smtp_port(raw: str) -> int | None:
+    value = raw.strip() or str(DEFAULT_SMTP_PORT)
+    if not value.isdigit():
+        return None
+    port = int(value)
+    return port if 1 <= port <= 65535 else None
+
+
+def _normalize_setup_smtp_security(raw: str) -> str | None:
+    value = raw.strip().lower() or DEFAULT_SMTP_SECURITY
+    return value if value in ("ssl", "starttls", "none") else None
+
+
+def _best_effort_config_permissions(path: Path) -> None:
+    """尽力限制为仅当前用户可读写；Windows 等平台不支持时静默跳过。"""
+
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _atomic_write_config(path: Path, config: Mapping[str, Any]) -> None:
+    temporary: Path | None = None
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        descriptor, name = tempfile.mkstemp(
+            prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent)
+        )
+        temporary = Path(name)
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(config, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        _best_effort_config_permissions(temporary)
+        os.replace(temporary, path)
+        temporary = None
+        _best_effort_config_permissions(path)
+    except BaseException as exc:
+        if temporary is not None:
+            try:
+                temporary.unlink()
+            except OSError:
+                pass
+        if not isinstance(exc, Exception):
+            raise
+        detail = getattr(exc, "strerror", None) or type(exc).__name__
+        raise ToolError(
+            f"无法写入配置文件 {path}：{detail}。配置未写入，请检查路径与目录权限。"
+        ) from None
+
+
+def _setup_failure_detail(detail: str, config: Mapping[str, Any]) -> str:
+    try:
+        return _redact(detail, EmailConfig.from_mapping(config))
+    except Exception:
+        return "详细原因已隐藏"
+
+
+def _collect_setup_config() -> dict[str, Any]:
+    _require_hidden_password_input()
+    sender = _setup_prompt_until_valid(
+        "请输入发信邮箱（同时用作 username 和 from）：",
+        _normalize_setup_sender,
+        "发信邮箱格式无效（需包含 @），请重新输入。",
+    )
+    while True:
+        password = _setup_read_password()
+        if password.strip():
+            break
+        print("应用专用密码不能为空，请重新输入。")
+    recipients = _setup_prompt_until_valid(
+        "请输入收件人邮箱（多个用英文逗号分隔）：",
+        _normalize_setup_recipients,
+        "收件人邮箱格式无效（每项都需包含 @，多个用英文逗号分隔），请重新输入。",
+    )
+    data_dir = _setup_prompt_until_valid(
+        f"请输入数据目录（回车使用默认 {DEFAULT_CONFIG_DATA_DIR}）：",
+        _normalize_setup_data_dir,
+        "数据目录不能包含换行或空字符，请重新输入。",
+    )
+    smtp_host = _setup_prompt_until_valid(
+        f"SMTP 主机（回车使用 {DEFAULT_SMTP_HOST}）：",
+        _normalize_setup_smtp_host,
+        "SMTP 主机不能为空或包含空白字符，请重新输入。",
+    )
+    smtp_port = _setup_prompt_until_valid(
+        f"SMTP 端口（回车使用 {DEFAULT_SMTP_PORT}）：",
+        _normalize_setup_smtp_port,
+        "SMTP 端口必须是 1 到 65535 的整数，请重新输入。",
+    )
+    smtp_security = _setup_prompt_until_valid(
+        "SMTP 安全模式（ssl/starttls/none，回车使用 ssl）：",
+        _normalize_setup_smtp_security,
+        "SMTP 安全模式必须是 ssl、starttls 或 none，请重新输入。",
+    )
+    return {
+        "channel": "email",
+        "smtp_host": smtp_host,
+        "smtp_port": smtp_port,
+        "smtp_security": smtp_security,
+        "username": sender,
+        "password": password,
+        "from": sender,
+        "to": recipients,
+        "data_dir": data_dir,
+        "wake_command": [],
+    }
+
+
+def run_setup(
+    *, config_path: str | os.PathLike[str] | None = None
+) -> tuple[int, str]:
+    """交互式生成 config.json，并在写入后执行 doctor 同款 SMTP 登录测试。"""
+
+    config_file = (
+        Path(config_path) if config_path is not None else resolve_config_path()
+    )
+    if config_file.exists():
+        if config_file.is_dir():
+            raise ToolError(f"配置路径是目录，无法写入配置：{config_file}。")
+        _setup_write_prompt(
+            f"配置文件已存在：{config_file}\n"
+            "覆盖会重写整个配置，且不会创建含密码的备份。\n"
+            "确认覆盖？输入 y 继续，其他输入取消："
+        )
+        try:
+            answer = input().strip().casefold()
+        except EOFError:
+            answer = ""
+        if answer not in ("y", "yes"):
+            return 0, f"未覆盖，现有配置未修改：{config_file}"
+
+    config = _collect_setup_config()
+    _atomic_write_config(config_file, config)
+    print(f"配置已写入：{config_file}")
+    print(
+        "正在测试 SMTP 登录（与 doctor 相同的登录检查，只登录，不发送邮件）...",
+        flush=True,
+    )
+    try:
+        loaded = load_config(config_file)
+        probe = probe_smtp_login(loaded)
+    except Exception as exc:
+        detail = _setup_failure_detail(str(exc), config)
+        return 1, "\n".join(
+            [
+                f"SMTP 登录测试：失败（配置已保留）：{detail}",
+                "请检查发信邮箱、应用专用密码以及 Gmail 两步验证是否已开启；"
+                "使用其他邮箱时请核对 SMTP 主机、端口和安全模式。",
+                "修正后可以重新运行 setup（覆盖前会再次确认），或手动编辑 config.json。",
+            ]
+        )
+    if probe is None:
+        return 0, "SMTP 登录测试：通过（只登录后退出，未发送邮件）。"
+    category, detail = probe
+    detail = _setup_failure_detail(detail, loaded)
+    if category == "auth":
+        hint = (
+            "认证失败：请检查发信邮箱和应用专用密码，并确认 Gmail 已开启两步验证"
+            "（Gmail 需要应用专用密码，不是普通登录密码）。"
+        )
+    else:
+        hint = (
+            "连接或登录失败：请检查 SMTP 主机、端口、安全模式与网络，"
+            "以及发信邮箱、应用专用密码和 Gmail 两步验证。"
+        )
+    return 1, "\n".join(
+        [
+            f"SMTP 登录测试：失败（配置已保留）：{detail}",
+            hint,
+            "修正后可以重新运行 setup（覆盖前会再次确认），或手动编辑 config.json。",
+        ]
+    )
+
+
 def _format_list(rows: list[dict[str, Any]]) -> str:
     if not rows:
         return "尚无已登记项目。"
@@ -2793,11 +3052,19 @@ def build_cli_parser() -> argparse.ArgumentParser:
     doctor.add_argument(
         "--no-network", action="store_true", help="跳过 SMTP 联网检查"
     )
+
+    sub.add_parser(
+        "setup",
+        help="交互式生成 config.json（密码隐藏输入；写入后测试 SMTP 登录）",
+    )
     return parser
 
 
 def _dispatch_cli(args: argparse.Namespace) -> tuple[int, str]:
     command = args.command
+    if command == "setup":
+        return run_setup()
+
     if command == "instruct":
         if args.text_file is not None:
             text = _read_instruction_text_file(args.text_file)

@@ -4,12 +4,12 @@
 
 Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：当 AI agent 完成任务、卡住、失败或需要人确认时，可以通过邮件把结果主动通知到外部收件人；项目负责人也可以通过本地指令通道给 agent 下达下一步指令，不必等人传话。
 
-当前版本为 **0.3.0**。它提供两个 MCP 工具：
+当前版本为 **0.3.1**。它提供两个 MCP 工具：
 
 - `notify`：发送邮件通知；可选绑定已登记项目，写入项目存档并返回通知编号。
 - `wait_instruction`：等待已登记项目的下一条负责人指令，并用 `ack_id` 确认已执行的指令。
 
-0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检。0.3.0 只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
+0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`。0.3.1 只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
 
 ## 适用场景
 
@@ -37,6 +37,24 @@ cd agent-notify
 
 ### 2. 创建本地配置
 
+#### 推荐：用交互式向导生成
+
+在交互式终端中运行：
+
+```powershell
+python agent_notify.py setup
+```
+
+向导会依次询问：发信邮箱（同时写入 `username` 和 `from`）、应用专用密码（输入不回显）、收件人邮箱（多个用英文逗号分隔）、数据目录（回车使用 `~/agent-notify-data`）、SMTP 主机（回车使用 `smtp.gmail.com`）、SMTP 端口（回车使用 `465`）和安全模式（`ssl` / `starttls` / `none`，回车使用 `ssl`）。
+
+写入配置后，向导会像 `doctor` 一样做一次 SMTP 登录测试：只登录后退出，不发送邮件（Gmail 仍会把这算作一次登录）。测试通过时退出码为 `0`；认证或连接失败时退出码为 `1`，但配置会保留，可按提示修正后重新运行 `setup` 或手动编辑 `config.json`。常规输出和错误信息都不会回显应用专用密码。
+
+- 如果配置文件已存在，向导会先询问是否覆盖；只有输入 `y` 或 `yes` 才会继续，其他输入（包括直接回车）会取消且不改动现有配置。覆盖会重写整个配置，`wake_command` 会写回 `[]`，且不会生成含密码的备份。
+- 配置写入使用同目录临时文件加原子替换；写入失败时旧配置保持不变。密码输入要求交互式终端；如果 stdin 不是终端（例如被其他程序接管），向导会拒绝写入配置，避免密码以可见方式输入。
+- 配置路径仍遵循 `AGENT_NOTIFY_CONFIG` 环境变量；未指定时写入脚本同目录的 `config.json`。`setup` 是 CLI 子命令，不会出现在 MCP 工具列表中，也不改变工具参数。
+
+#### 手动创建
+
 仓库只包含占位示例，真实配置放在本地，不要提交：
 
 ```powershell
@@ -47,7 +65,7 @@ Copy-Item config.example.json config.json
 
 | 字段 | 必填 | 说明 |
 |---|---|---|
-| `channel` | 是 | 通道名；0.3.0 只能是 `email` |
+| `channel` | 是 | 通道名；0.3.1 只能是 `email` |
 | `smtp_host` | 是 | SMTP 服务器地址，例如 Gmail 为 `smtp.gmail.com` |
 | `smtp_port` | 是 | SMTP 端口，1 到 65535 的整数 |
 | `smtp_security` | 是 | `ssl`、`starttls` 或 `none` |
@@ -87,7 +105,7 @@ Copy-Item config.example.json config.json
 4. 复制生成的 16 位密码，去掉空格后填入 `config.json` 的 `password`。Google 只展示一次，请直接保存在本地配置中，不要发到聊天、提交到仓库或写进通知内容。
 5. Gmail 的 SMTP 配置可填：`smtp_host` 为 `smtp.gmail.com`，`smtp_port` 为 `465`，`smtp_security` 为 `ssl`；也可以使用 `587` 端口配合 `starttls`。`username` 和 `from` 填该 Gmail 地址。
 
-如果账号没有“应用专用密码”入口，请确认两步验证已开启，或检查 Google Workspace 管理员是否禁用了该功能。0.3.0 不支持 OAuth 发信；受组织策略限制、无法使用 SMTP 应用专用密码时，请改用其他邮箱的 SMTP 设置。
+如果账号没有“应用专用密码”入口，请确认两步验证已开启，或检查 Google Workspace 管理员是否禁用了该功能。0.3.1 不支持 OAuth 发信；受组织策略限制、无法使用 SMTP 应用专用密码时，请改用其他邮箱的 SMTP 设置。
 
 不再使用某个应用专用密码时，可以在同一个 Google 账号页面撤销它。
 
@@ -146,6 +164,9 @@ python agent_notify.py --help
 常用命令：
 
 ```powershell
+# 交互式生成或覆盖本地配置（密码隐藏输入；写入后只做 SMTP 登录测试，不发信）
+python agent_notify.py setup
+
 # 登记项目，可选绑定项目目录（会向该目录的 AGENTS.md 追加协议片段）
 python agent_notify.py register my-project --path C:\work\my-project
 
@@ -162,7 +183,7 @@ python agent_notify.py instruct my-project --text "请先运行测试再提交�
 python agent_notify.py instruct my-project --text-file C:\notes\instruction.txt --expires-hours 24
 
 # 命令行发送通知（与 MCP notify 使用同一执行逻辑和存档）
-python agent_notify.py notify --project my-project --task "完成测试" --status done --summary "全部测试通过" --details "154 项" --next "等待复核"
+python agent_notify.py notify --project my-project --task "完成测试" --status done --summary "全部测试通过" --details "165 项" --next "等待复核"
 
 # 等待/确认指令（stdout 与 MCP 工具返回文本一致：紧凑 JSON）
 python agent_notify.py wait my-project --timeout 30
@@ -407,7 +428,7 @@ python agent_notify.py unregister my-project
 - 发送失败时，把本次通知的 `failed_at`、`subject`、`body` 和脱敏后的 `reason` 作为一行 JSON 追加写入配置同目录的 `notify-failures.log`；若提供了已登记 `project`，还会在项目 `log.md` 追加失败结果。参数或配置校验失败时不发邮件，也不写失败日志。
 - 如果失败日志也写不进去，返回错误会同时说明发送失败、日志写入失败以及通知内容未能留存。
 - 部分收件人被服务器拒绝时视为失败并记录；成功返回表示 SMTP 服务器已接受全部收件人的邮件，不等同于收件人已阅读。
-- 0.3.0 不做失败补发、通知队列或自动重试；`notify` 的 5 分钟限流按本地状态计算，不是分布式限流。
+- 0.3.1 不做失败补发、通知队列或自动重试；`notify` 的 5 分钟限流按本地状态计算，不是分布式限流。
 
 ## 安全提醒
 
@@ -431,15 +452,18 @@ python -m py_compile agent_notify.py
 python -m unittest discover -s tests -v
 ```
 
-本机已实测的命令与版本：`python` 3.12.4 和 `py` 3.14.0；安装后请以自己环境的 `python --version` 或 `py --version` 为准。当前测试集共 **154** 项，使用模拟 SMTP 和临时数据目录，不会真实发送邮件。覆盖：
+本机已实测的命令与版本：`python` 3.12.4 和 `py` 3.14.0；安装后请以自己环境的 `python --version` 或 `py --version` 为准。当前测试集共 **165** 项，使用模拟 SMTP 和临时数据目录，不会真实发送邮件。覆盖：
 
 - 参数校验、标题与正文组装、截断、可选字段省略、配置读取与错误提示、SSL/STARTTLS/不加密流程、发送失败与失败日志、JSON-RPC 协议与 stdout 协议纯净；
 - 0.2.0 的数据目录解析、项目参数、限流与存档、指令读取与确认、等待取消/EOF 和跨进程文件锁；
 - 0.3.0 的项目登记/取消登记/只读列表与状态、自动补登记仅一次、协议片段追加与幂等、`instruct` 唤醒命令隔离与容错、`doctor` 只读与联网登录探测、CLI 退出码与输出、MCP 工具 schema 快照锁定，以及多项目并发等待/通知、并发写入与并发登记。
+- 0.3.1 的 `setup` 交互式向导：默认与自定义字段、隐藏密码输入、已有配置确认与取消、整份覆盖且不备份旧密码、非法输入重试、非交互终端拒绝写入、写入失败保留旧配置、SMTP 登录成功/认证失败/连接失败、错误脱敏和权限收紧失败容错（全部使用模拟 SMTP）。
 
 ## 实测记录（2027-01-02）
 
 以下为 v0.3.0 在本机的真实验收结果。环境为 Windows，时区 +09:00；CLI 使用 Python 3.12.4，测试套件另用 `py`（3.14.0）复跑。真实配置、密码和收件地址只在本机使用，不写入本文或仓库。
+
+v0.3.1 的 `setup` 向导目前只由模拟测试覆盖，尚未在本机以真实 SMTP 配置运行，因此不在此列出实测数据。
 
 | 项目 | 结果 |
 |---|---|
@@ -491,7 +515,7 @@ python -m unittest discover -s tests -v
 
 - 邮件延迟约为分钟级，具体取决于邮箱服务商和网络；不保证实时送达。SMTP 成功只代表服务器接受，不代表已到达或已读。
 - 发送失败不自动重试，失败内容只追加到本地日志，不自动补发；需要人工或后续版本处理。
-- 0.3.0 只支持邮件通道，不支持 ntfy、webhook、企业微信等其他通道；不支持 OAuth 发信。
+- 0.3.1 只支持邮件通道，不支持 ntfy、webhook、企业微信等其他通道；不支持 OAuth 发信。
 - 没有图形界面、通知队列、失败补发、跨机器同步或远程推送；指令来自本地文件。
 - `wait_instruction` 的 `wake_command` 是显式本机 CLI 触发，不是常驻 watcher；直接子进程超时会被终止，但其派生的后台进程不保证终止。
 - `wait_instruction` 同一项目同时只允许一个等待者；超时不会自动重试或续等，由调用方决定是否续等。
