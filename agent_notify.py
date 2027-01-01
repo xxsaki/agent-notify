@@ -28,7 +28,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"

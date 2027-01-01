@@ -4,12 +4,12 @@
 
 Agent Notify is a local MCP server with a small local collaboration CLI. When an AI agent finishes a task, gets blocked, fails, or needs a decision, it can notify a recipient by email. A supervisor can also write a local instruction for an agent project, and the agent can wait for and acknowledge it.
 
-Current version: **0.3.1**. It exposes two MCP tools:
+Current version: **0.4.0**. It exposes two MCP tools:
 
 - `notify` — send an email notification; optionally attach it to a registered project, archive it, and get a notification ID back.
 - `wait_instruction` — wait for the next instruction of a registered project and acknowledge delivered instructions.
 
-Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 adds the interactive `setup` configuration wizard. Version 0.3.1 sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
+Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 added the interactive `setup` configuration wizard; version 0.4.0 adds the optional DeepSeek Harness companion plugin `dsh-agent-notify`, which wakes a mapped idle session when its project has an unclaimed instruction. The current version sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
 
 ## Use cases
 
@@ -65,7 +65,7 @@ On macOS/Linux use `cp config.example.json config.json` instead. Edit `config.js
 
 | Field | Required | Description |
 | --- | --- | --- |
-| `channel` | yes | Channel name; must be `email` in 0.3.1 |
+| `channel` | yes | Channel name; must be `email` in 0.4.0 |
 | `smtp_host` | yes | SMTP server, e.g. `smtp.gmail.com` |
 | `smtp_port` | yes | SMTP port, integer 1–65535 |
 | `smtp_security` | yes | `ssl`, `starttls`, or `none` |
@@ -105,7 +105,7 @@ Your normal Gmail password does not work for SMTP login. Use an app password:
 4. Copy the 16-character password, remove spaces, and place it in `config.json` as `password`. Google shows it once. Store it only in the local config — never in chat, the repo, or a notification.
 5. Gmail SMTP: `smtp_host` `smtp.gmail.com`, `smtp_port` `465`, `smtp_security` `ssl`; port `587` with `starttls` is also supported. `username` and `from` are the Gmail address.
 
-If no app-password entry exists, check 2-Step Verification and Google Workspace admin policies. Version 0.3.1 does not support OAuth sending; use a provider that permits SMTP app passwords instead. Revoke unused app passwords on the same account page.
+If no app-password entry exists, check 2-Step Verification and Google Workspace admin policies. Version 0.4.0 does not support OAuth sending; use a provider that permits SMTP app passwords instead. Revoke unused app passwords on the same account page.
 
 ### 4. Other mail providers
 
@@ -282,6 +282,62 @@ Confirm the prompt to run the local command, then use the connection test. It sh
 
 If the server already exists from the UI, add only `toolCallTimeoutMs` to its `config`; do not add a duplicate. Save, then disable and re-enable the connector. Other clients use different setting names. If a client hard-caps calls at 60 seconds and cannot be changed, use shorter `timeout_seconds` values or avoid long waits there.
 
+## Optional companion plugin: wake an idle DSH session
+
+`dsh-agent-notify` is an optional DeepSeek Harness plugin added in v0.4.0. It covers one cold-start gap: an instruction has been written to a project, but the DSH session that owns the project is idle and nobody calls `wait_instruction`. When the plugin sees an unclaimed instruction for a mapped project, it asks the mapped idle session to claim it.
+
+This is a DSH companion plugin, not another MCP server, and it does not replace the core server described above. Users of other MCP clients, or anyone who does not need automatic waking, can skip it entirely. It is disabled by default.
+
+Requirements:
+
+- DeepSeek Harness 0.4.x; this host's acceptance run used **0.4.0-rc.2**. It depends on the DSH plugin bundle format and the `sessionController` service, so other DSH versions and other MCP clients are not guaranteed to work.
+- A project registered with core Agent Notify and an existing DSH session that can receive a message. The plugin never creates a session.
+- Node built-ins only; there are no third-party npm dependencies.
+
+### 1. Install the plugin
+
+1. Clone and configure core Agent Notify as described above. The plugin lives in the repository's `dsh-agent-notify` subdirectory.
+2. Open DeepSeek Harness → Plugins → Add plugin, choose the local directory `agent-notify\dsh-agent-notify`, and finish installation. The exact local-install entry may differ between DSH versions; the version's own local-plugin installation method is also fine.
+3. The installed list should show “Agent Notify 会话唤醒” (package `dsh-agent-notify`). It starts disabled.
+
+### 2. Map projects to sessions
+
+Register the project in core Agent Notify and prepare an existing DSH session. The session's More actions menu has **Copy Session ID**; copy the `session-xxxxxxxx-...` value.
+
+Merge this entry into the current DSH profile's `cordis.patch.yml` (on Windows normally `%USERPROFILE%\.dsh\profiles\<profile>\cordis.patch.yml`). Write only your own profile and do not add a duplicate `agent-notify-wake` entry:
+
+```yaml
+- insert:
+    - id: agent-notify-wake
+      name: 'dsh-agent-notify'
+      config:
+        enabled: true
+        dataDir: 'C:\Users\you\agent-notify-data'
+        projects:
+          'my-project': { sessionId: 'session-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' }
+```
+
+- `dataDir` must be an absolute path to the **core** Agent Notify data directory (`AGENT_NOTIFY_DATA_DIR`, the config's `data_dir`, or the default `~/agent-notify-data`), **not** the directory containing `config.json`.
+- Keys in `projects` are lowercase project names that are registered in core; values are existing DSH session IDs. Multiple projects are evaluated independently.
+- With `enabled: false` there is no polling. With no usable mapping, or with conflicting mappings, the plugin does not wake anyone and logs a visible warning.
+- After saving, disable and re-enable “Agent Notify 会话唤醒” in DSH, or reload DSH. Keep the core MCP connector working: the actual claim still comes from `wait_instruction`.
+
+### 3. Behavior and boundaries
+
+- Every 5 seconds the plugin reads only `<dataDir>/<project>/state.json` and `instructions.jsonl`. It does not read `config.json`, passwords, or mail content.
+- Core state decides what is claimed: IDs in `seen_ids`, `consumed_ids`, or `pending` are treated as claimed; expired and invalid instruction lines are ignored. The plugin never claims, acknowledges, or rewrites instructions or state.
+- It only submits a wake when the session's status is `idle`. Busy or paused sessions are skipped and do not consume an attempt.
+- The same batch of unclaimed instructions gets at most two attempts, with at least 120 seconds between the first and second. There is at least a 30-second cooldown after each attempt, including the first, so the shortest gap between attempts is 120 seconds. Attempts include resolve failures, unavailable sessions, and a rejected `steer`.
+- The wake message contains only the project name and a pointer to `wait_instruction` with its parameters; it never contains the instruction body. Its `source.kind` is `user`.
+- The plugin sends no email and does not call `notify`, read mail settings, create sessions, or acknowledge instructions. Disabling or removing it only stops waking; core MCP tools and pending instructions remain.
+- It is not a general-purpose background scheduler. It runs inside DSH and does not serve other MCP clients.
+
+### 4. Local acceptance and removal
+
+The v0.4.0 acceptance run on Windows (+09:00) used DSH **0.4.0-rc.2** with an isolated temporary data directory, temporary registered project `wake_v04_test`, temporary test MCP connector, and a separate test session. After instruction `instr-20270102-025132-263cd5` was written, automatic wake was injected once the session was idle; the test session claimed and acknowledged it through the temporary MCP connector with `wait_instruction`. No real mail configuration was used and no mail was sent. Temporary mappings, test connector, test session, and temporary data were removed afterward; the plugin remains disabled by default.
+
+To stop waking, turn the plugin off in DSH. To remove it, uninstall/delete the plugin and confirm the profile no longer contains `agent-notify-wake`. Removing the plugin does not delete core project data.
+
 ## Tool: `notify`
 
 | Parameter | Required | Description |
@@ -367,7 +423,7 @@ With nothing within the wait: `{"status":"timeout"}`. If the requested timeout w
 - A send failure appends one JSON line (`failed_at`, `subject`, `body`, scrubbed `reason`) to `notify-failures.log` next to the config, whether or not `project` was supplied. SMTP settings are never logged. A registered project also gets a failure result in its `log.md`. Parameter/config validation errors send nothing and write no failure log.
 - If the failure log cannot be written, the error reports both failures and that content was not preserved.
 - Rejected recipients count as failure. Success means the SMTP server accepted the message for all recipients, not that anyone received or read it.
-- No resend, queue, or auto-retry in 0.3.1. The five-minute rate limit is local, not distributed.
+- No resend, queue, or auto-retry in 0.4.0. The five-minute rate limit is local, not distributed.
 
 ## Security notes
 
@@ -378,6 +434,7 @@ With nothing within the wait: `{"status":"timeout"}`. If the requested timeout w
 - `instructions.jsonl` is a local collaboration channel. Anyone who can write it can influence the agent. Restrict permissions and trust only its writers.
 - `register --path` appends collaboration rules to that directory's `AGENTS.md`. Confirm the directory and its existing rules allow this.
 - `wake_command` can run an arbitrary authorized local command. Use only trusted commands; it is never triggered by MCP tools.
+- The optional `dsh-agent-notify` reads only `state.json` and `instructions.jsonl` for mapped projects. Map only trusted sessions. The instruction body is not put in the wake message, but the target agent still reads it from the local instruction file, so protect that directory.
 - Do not paste config values into issues, chats, or test output.
 - With `smtp_security: "none"`, credentials are unencrypted. Use only in trusted test settings.
 - Mail passes through your provider. Confirm that recipient and provider policies are acceptable for sensitive projects.
@@ -389,9 +446,20 @@ From the project directory (shown for PowerShell; `py` may be used where `python
 ```powershell
 python -m py_compile agent_notify.py
 python -m unittest discover -s tests -v
+node --test dsh-agent-notify/tests/dsh_agent_notify.test.mjs
 ```
 
-Verified locally with `python` 3.12.4 and `py` 3.14.0. The suite contains **165** tests using mock SMTP and temporary data directories; no real mail is sent. Coverage includes parameters, subject/body and truncation, config/error handling, SSL/STARTTLS/none flows, failure logging, JSON-RPC/stdout purity, rate limiting and archives, instruction reading and ack, cancellation/EOF, file locks, and the 0.3.0 registry, backfill, read-only list/status/doctor, CLI exit codes, wake-command isolation, tool-schema snapshot, and concurrent registry/instruction/notification behavior. The 0.3.1 tests cover the `setup` wizard: default and custom fields, hidden password input, existing-config confirmation and cancel, whole-file overwrite without a password backup, invalid-input retries, refusal on a non-interactive stdin, preserving the old config when a write fails or is interrupted, SMTP login success/auth failure/connection failure, error redaction, and tolerance when permission tightening fails (all with mock SMTP).
+Verified locally with `python` 3.12.4, `py` 3.14.0, and DSH's bundled Node v24.22.3. The Python core has **165** tests and the optional plugin has **19** Node tests, using mock SMTP, a mock session controller, and temporary data directories; no real mail is sent and no live session is disturbed.
+
+If `node` is not on PATH, use the Node bundled with DSH, for example:
+
+```powershell
+& 'C:\path\to\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe' --test dsh-agent-notify/tests/dsh_agent_notify.test.mjs
+```
+
+The Python core covers parameters, subject/body and truncation, config/error handling, SSL/STARTTLS/none flows, failure logging, JSON-RPC/stdout purity, rate limiting and archives, instruction reading and ack, cancellation/EOF, file locks, and the 0.3.0 registry, backfill, read-only list/status/doctor, CLI exit codes, wake-command isolation, tool-schema snapshot, and concurrent registry/instruction/notification behavior. The 0.3.1 tests cover the `setup` wizard: default and custom fields, hidden password input, existing-config confirmation and cancel, whole-file overwrite without a password backup, invalid-input retries, refusal on a non-interactive stdin, preserving the old config when a write fails or is interrupted, SMTP login success/auth failure/connection failure, error redaction, and tolerance when permission tightening fails (all with mock SMTP).
+
+The 19 plugin tests cover default-disabled config, `dataDir`/project/session validation, conflicting mappings and the no-mapping warning; unclaimed-instruction collection, expiry/claimed/invalid filtering, partial lines and CRLF, corrupt state and unreadable files; message privacy and immutable message shape; idle-only waking, cooldown, the two-attempt limit and retry delay, busy sessions not consuming attempts, batch refresh and claim reset, redacted failure logging; multi-project isolation, one-time data-error notices, timer disposal, the `apply` lifecycle, and manifest exports with no third-party dependencies.
 
 ## Real-world measurements (recorded 2027-01-02)
 
@@ -449,8 +517,9 @@ Separately, the fixed `tools/list` `result` compact JSON (full schema for both t
 
 - Email latency is minute-scale and provider/network dependent; no real-time guarantee. SMTP acceptance does not mean delivery or reading.
 - Send failures are not retried or resent automatically; failed content is only logged.
-- Email channel only in 0.3.1; no ntfy, webhook, WeCom, or OAuth sending.
-- No GUI, notification queue, resend, remote push, or cross-machine sync.
+- Email channel only in 0.4.0; no ntfy, webhook, WeCom, or OAuth sending.
+- The core has no GUI, notification queue, resend, remote push, or cross-machine sync.
+- The optional `dsh-agent-notify` depends on DeepSeek Harness 0.4.x host interfaces and may need adaptation when DSH is upgraded; it is not a general watcher. It only tries to wake an existing mapped idle session and does not guarantee the agent will act on the instruction. After two attempts on the same batch, it stops until the unclaimed-instruction set changes or the plugin restarts/reloads.
 - `wake_command` is only triggered explicitly by local CLI `instruct`; there is no resident watcher. Timed-out direct children are terminated, but descendants they spawn are not guaranteed to be stopped.
 - One waiter per project. Timeouts do not auto-retry; the caller decides whether to wait again.
 - Rate limiting and the project registry are local per data directory, not shared across machines.

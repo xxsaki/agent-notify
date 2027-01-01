@@ -1,0 +1,9 @@
+# 默认关闭。启用时才读取 dataDir 与 projects，不会自动唤醒未映射的会话。
+# dataDir 是 Agent Notify 的核心数据目录，不是 config.json 所在目录。
+- insert:
+    - id: agent-notify-wake
+      name: 'dsh-agent-notify'
+      config:
+        enabled: false
+        dataDir: ''
+        projects: {}
