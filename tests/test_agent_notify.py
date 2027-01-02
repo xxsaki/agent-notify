@@ -1,4 +1,4 @@
-"""Agent Notify v0.5.0 的单元测试、CLI 与协议集成测试。
+"""Agent Notify v0.6.0 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -102,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.5.0")
+        self.assertEqual(an.__version__, "0.6.0")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -983,7 +983,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.5.0"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.6.0"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1032,18 +1032,19 @@ class ProtocolTests(TemporaryProjectMixin):
         )
 
     def test_v03_tools_schema_matches_v02_compact_json_snapshot(self) -> None:
-        # v0.2.0（提交 de6ff64）的 tools/list result 紧凑序列化快照：
-        # 1924 UTF-8 字节 / 1392 字符。任何 schema、描述、字段顺序变化都必须显式更新。
+        # v0.2.0（提交 de6ff64）的 tools/list result 紧凑序列化快照；
+        # v0.6.0 默认等待改 20 秒后为 1922 UTF-8 字节 / 1390 字符。
+        # 任何 schema、描述、字段顺序变化都必须显式更新。
         response = an.handle_request(self.request("tools/list", {}))
         serialized = json.dumps(
             response["result"], ensure_ascii=False, separators=(",", ":")
         )
         raw = serialized.encode("utf-8")
-        self.assertEqual(len(raw), 1924)
-        self.assertEqual(len(serialized), 1392)
+        self.assertEqual(len(raw), 1922)
+        self.assertEqual(len(serialized), 1390)
         self.assertEqual(
             hashlib.sha256(raw).hexdigest(),
-            "ac88d8a33d3acaebc1be71515a8df22df956c9ea3b30402caf8e220751fe2e15",
+            "66c3d86ab0959593da0778d6db859e51a0dc4bc5ad50f42a4d321dd4acf3b97e",
         )
 
     def test_unknown_method_returns_standard_error_and_keeps_serving(self) -> None:
@@ -1244,7 +1245,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.5.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.6.0")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -1842,6 +1843,27 @@ class WaitInstructionTests(TemporaryProjectMixin):
                         {"project": "p", "timeout_seconds": bad}
                     )
 
+    def test_default_timeout_is_20_seconds_and_uses_constant(self) -> None:
+        self.assertEqual(an.WAIT_DEFAULT_SECONDS, 20)
+        self.assertEqual(an.WAIT_MAX_SECONDS, 600)
+        definition = an.WAIT_TOOL_DEFINITION
+        timeout_schema = definition["inputSchema"]["properties"]["timeout_seconds"]
+        self.assertEqual(timeout_schema["default"], 20)
+        self.assertIn("20 秒", definition["description"])
+        self.assertEqual(
+            an._validate_wait_arguments({"project": "p"}),
+            ("p", 20, False, None),
+        )
+        self.assertEqual(
+            an._validate_wait_arguments({"project": "p", "timeout_seconds": 0}),
+            ("p", 0, False, None),
+        )
+        with mock.patch.object(an, "WAIT_DEFAULT_SECONDS", 0):
+            result = an.execute_wait_instruction(
+                {"project": self.project}, data_dir=self.data_dir, now=FIXED_TIME
+            )
+        self.assertEqual(result, '{"status":"timeout"}')
+
     def test_cancel_during_wait_returns_none_without_archive(self) -> None:
         cancel = threading.Event()
         thread, holder = self.start_wait(timeout_seconds=5, cancel_event=cancel)
@@ -2167,6 +2189,17 @@ class V03CliTests(TemporaryProjectMixin):
                 self.assertEqual(completed.returncode, 2, completed.stderr)
                 self.assertTrue(completed.stderr.strip())
                 self.assertNotIn("Traceback", completed.stderr)
+
+    def test_cli_wait_default_timeout_is_20_seconds(self) -> None:
+        parser = an.build_cli_parser()
+        parsed = parser.parse_args(["wait", "proj-1"])
+        self.assertEqual(parsed.timeout_seconds, 20)
+        explicit = parser.parse_args(["wait", "proj-1", "--timeout", "30"])
+        self.assertEqual(explicit.timeout_seconds, 30)
+        completed = self.run_cli("wait", "--help")
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("默认 20", completed.stdout)
+        self.assertIn("最大 600", completed.stdout)
 
     def test_notify_argument_errors_are_exit_2_before_config_and_no_secret(self) -> None:
         missing = self.tmp / "definitely-missing-config.json"
@@ -3045,6 +3078,7 @@ class V03RegistrationCoverageTests(TemporaryProjectMixin):
             "`notify`",
             "`ack_id`",
             "续等 2 次",
+            "每次等待默认 20 秒",
             "commit",
             "push",
             "config.json",
@@ -3392,7 +3426,14 @@ class V03DoctorCoverageTests(TemporaryProjectMixin):
             )
         self.assertEqual(code, 1, report)
         self.assertIn("[失败] Python 版本", report)
-        for marker in ("240", "600", "660000", "notify", "wait_instruction", "0.5.0"):
+        for marker in (
+            "默认等待 20 秒",
+            "600",
+            "660000",
+            "notify",
+            "wait_instruction",
+            "0.6.0",
+        ):
             self.assertIn(marker, report)
 
     def test_doctor_no_network_and_failed_config_skip_smtp_without_probe(self) -> None:

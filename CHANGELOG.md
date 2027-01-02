@@ -2,6 +2,17 @@
 
 本项目采用语义化版本号。以下记录从 0.1.0 开始。
 
+## [0.6.0] - 2027-01-02
+
+### 变更
+
+- `wait_instruction` 默认等待从 240 秒改为 20 秒（`WAIT_DEFAULT_SECONDS = 20`）：MCP 工具描述与 schema 默认值、服务端缺省校验、CLI `wait --timeout` 默认值与帮助同步更新；上限 600 秒、显式 `timeout_seconds`（含 `0` 只检查一次不等待、超限截断标记）和 `ack_id` 语义不变；未被调用的 `_probe_wait` 改用同一常量。
+- `doctor` 提醒改为「wait_instruction 默认等待 20 秒；如显式传入更长 timeout_seconds（上限 600 秒），请确认 MCP 客户端工具超时 >600 秒；DeepSeek Harness 可设置 toolCallTimeoutMs: 660000」。默认 20 秒落在 DSH 默认 60 秒工具调用超时内，显式长等待仍可按文档配置。
+- 写入项目 `AGENTS.md` 的协作协议模板补充「每次等待默认 20 秒，超时后最多续等 2 次（约 1 分钟）；仍无指令就停下报告」；续等次数保持 2 次、服务端仍不自动续等；已登记项目的旧片段不自动改写（幂等保护），文档说明手动更新方式。
+- `README.md`、`README.en.md` 同步默认等待、参数表、示例、客户端超时设置、协议摘要、版本号与验收记录；插件设置页不增加默认等待可调项，伴随插件代码与版本（0.5.0）保持不变。
+- 版本号更新为 `0.6.0`（核心）；Python 测试从 171 项增至 173 项：更新 `tools/list` 快照（1922 字节 / 1390 字符）、`doctor` 与协议模板标记，新增默认值测试（常量、schema 默认值与描述、缺省校验、CLI 默认与帮助、缺省执行路径读取常量）；Node 测试仍为 46 项。
+- 在 Windows、时区 +09:00 完成隔离实测：临时数据目录、临时配置与临时登记项目 `tmp-wait20`。MCP stdio `tools/list` 显示 `timeout_seconds` 默认 20、描述「至多等 20 秒（上限 600）」；`tools/call wait_instruction` 只传 `project` 约 20.0 秒返回 `{"status":"timeout"}`（未截断），显式 `timeout_seconds: 0` 约 0.00 秒返回；CLI `wait` 默认约 20.1 秒、`--timeout 1` 约 1.1 秒、`--timeout 0` 约 0.1 秒；`doctor --no-network` 退出码 0 并输出新提醒与版本 0.6.0。未读取真实 `config.json`、未改动真实数据与映射，临时资产已清理。
+
 ## [0.5.0] - 2027-01-02
 
 ### 新增

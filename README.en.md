@@ -4,12 +4,12 @@
 
 Agent Notify is a local MCP server with a small local collaboration CLI. When an AI agent finishes a task, gets blocked, fails, or needs a decision, it can notify a recipient by email. A supervisor can also write a local instruction for an agent project, and the agent can wait for and acknowledge it.
 
-Current version: **0.5.0**. It exposes two MCP tools:
+Current version: **0.6.0**. It exposes two MCP tools:
 
 - `notify` — send an email notification; optionally attach it to a registered project, archive it, and get a notification ID back.
 - `wait_instruction` — wait for the next instruction of a registered project and acknowledge delivered instructions.
 
-Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 added the interactive `setup` configuration wizard; version 0.4.0 added the optional DeepSeek Harness companion plugin `dsh-agent-notify`, which wakes a mapped idle session when its project has an unclaimed instruction; version 0.4.1 adds a settings page for the plugin (manual mappings, data directory, enable and pause switches) and wake suppression (control suppression, startup backlog, window budget, and a runtime state file); version 0.5.0 adds an email settings section to the plugin settings page (read and save the core `config.json` sender/recipient addresses, app password, and SMTP parameters, and send a test mail) plus a core `test-mail` subcommand. The current version sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
+Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 added the interactive `setup` configuration wizard; version 0.4.0 added the optional DeepSeek Harness companion plugin `dsh-agent-notify`, which wakes a mapped idle session when its project has an unclaimed instruction; version 0.4.1 adds a settings page for the plugin (manual mappings, data directory, enable and pause switches) and wake suppression (control suppression, startup backlog, window budget, and a runtime state file); version 0.5.0 adds an email settings section to the plugin settings page (read and save the core `config.json` sender/recipient addresses, app password, and SMTP parameters, and send a test mail) plus a core `test-mail` subcommand; version 0.6.0 lowers the default wait of `wait_instruction` from 240 to 20 seconds (the 600-second cap and explicit `timeout_seconds` are unchanged; CLI `wait`, the `doctor` reminder, and the collaboration protocol are updated in sync, so an idle session can be woken by the companion plugin). The current version sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
 
 ## Use cases
 
@@ -187,6 +187,7 @@ python agent_notify.py instruct my-project --text-file C:\notes\instruction.txt 
 python agent_notify.py notify --project my-project --task "Tests" --status done --summary "All tests passed" --details "165 tests"
 
 # Wait / acknowledge; stdout is the same compact JSON as the MCP tool text
+python agent_notify.py wait my-project                      # waits 20 seconds by default
 python agent_notify.py wait my-project --timeout 30
 python agent_notify.py wait my-project --timeout 0 --ack-id instr-20270101-193000-a1b2c3
 
@@ -208,7 +209,7 @@ python agent_notify.py unregister my-project
 - Errors explain whether project data, `instructions.jsonl`, or `AGENTS.md` may already have been written and whether retrying is safe (it is).
 - `unregister` removes only the registry entry. It deletes no project data, instructions, logs, or `AGENTS.md` content.
 
-The appended protocol tells the project's agent to use its project identifier with `wait_instruction` and `notify`, check for a pending instruction at session start, execute and acknowledge instructions, stop on `wait_user`/`stop`, continue waiting at most twice after a timeout, not commit/push/create remotes without explicit approval, not read `config.json`, and not put secrets in notifications. It is guidance only; agents and project rules still determine actual behavior, so review it for your project.
+The appended protocol tells the project's agent to use its project identifier with `wait_instruction` and `notify`, check for a pending instruction at session start, execute and acknowledge instructions, stop on `wait_user`/`stop`, wait 20 seconds by default and continue waiting at most twice after a timeout (about one minute in total) before stopping and reporting, not commit/push/create remotes without explicit approval, not read `config.json`, and not put secrets in notifications. It is guidance only; agents and project rules still determine actual behavior, so review it for your project. An existing project's `AGENTS.md` snippet is not rewritten automatically (a present start marker is skipped); update it manually, or remove the old snippet and run `register` again to get the new one.
 
 ### Optional local wake command
 
@@ -270,7 +271,7 @@ Confirm the prompt to run the local command, then use the connection test. It sh
 
 ### Client tool-call timeout
 
-`wait_instruction` waits 240 seconds by default and up to 600. DeepSeek Harness defaults to 60,000 ms per tool call, which may terminate a wait before the server returns `timeout`. Set the per-server tool-call timeout above 600 seconds, for example `660000` ms, in the `agent-notify` entry of the profile's `cordis.patch.yml`:
+`wait_instruction` waits 20 seconds by default and up to 600. DeepSeek Harness defaults to 60,000 ms per tool call, so the default 20-second wait fits inside it. Only when passing a longer explicit `timeout_seconds` (for example 240 or 600 seconds) do you need to set the per-server tool-call timeout above 600 seconds, for example `660000` ms, in the `agent-notify` entry of the profile's `cordis.patch.yml`:
 
 ```yaml
 - insert:
@@ -285,7 +286,7 @@ Confirm the prompt to run the local command, then use the connection test. It sh
         toolCallTimeoutMs: 660000
 ```
 
-If the server already exists from the UI, add only `toolCallTimeoutMs` to its `config`; do not add a duplicate. Save, then disable and re-enable the connector. Other clients use different setting names. If a client hard-caps calls at 60 seconds and cannot be changed, use shorter `timeout_seconds` values or avoid long waits there.
+If the server already exists from the UI, add only `toolCallTimeoutMs` to its `config` (needed only for explicit long waits); do not add a duplicate. Save, then disable and re-enable the connector. Other clients use different setting names. If a client hard-caps calls at 60 seconds and cannot be changed, the default 20 seconds still works; explicit `timeout_seconds` values should stay within that limit.
 
 ## Optional companion plugin: wake an idle DSH session
 
@@ -353,6 +354,8 @@ The v0.4.1 acceptance run used the same Windows, +09:00, and DSH **0.4.0-rc.2** 
 
 The v0.5.0 acceptance run used the same Windows, +09:00, and DSH **0.4.0-rc.2** environment: the desktop GUI saved email settings and sent a test mail through the DSH web service inside Electron using POST (verifying Electron POST compatibility); with a temporary `config.json`, a local fake SMTP server, and a sentinel app password it verified that saving applies the sender/recipient addresses, unknown keys are preserved, corrupt JSON (with BOM) is refused without overwriting, the test mail reaches 2 recipients, connection failures return scrubbed errors without leaking the password, and a `data_dir` mismatch is only a notice; test sending created no data directory or log; the real `config.json` was not read and real mappings were untouched, and temporary probe assets were cleaned up. 46 Node tests and 171 Python tests passed.
 
+The v0.6.0 acceptance run used the same Windows, +09:00 environment with a temporary `AGENT_NOTIFY_DATA_DIR`, a temporary `AGENT_NOTIFY_CONFIG`, and a temporary registered project `tmp-wait20` (no path bound). The MCP stdio server reported version 0.6.0; in `tools/list` the `wait_instruction` schema had `timeout_seconds` default 20 and the description "at most 20 seconds (cap 600)"; `tools/call wait_instruction` with only `project` returned `{"status":"timeout"}` after about 20.0 seconds (not clamped), and an explicit `timeout_seconds: 0` returned in about 0.00 seconds; CLI `wait tmp-wait20` took about 20.1 seconds, `--timeout 1` about 1.1 seconds, and `--timeout 0` about 0.1 seconds, each returning `{"status":"timeout"}`; `doctor --no-network` exited 0 and printed the "default wait 20 seconds", "cap 600 seconds", and "toolCallTimeoutMs: 660000" reminder plus version 0.6.0. The real `config.json` was not read, the real data directory and mappings were untouched, and temporary assets were cleaned up. 46 Node tests and 173 Python tests passed.
+
 To stop waking, turn the plugin off in DSH or turn on the pause switch. To remove it, uninstall/delete the plugin and confirm the profile no longer contains `agent-notify-wake`. Removing the plugin does not delete core project data.
 
 ## Tool: `notify`
@@ -392,7 +395,7 @@ With a registered `project`, the notification and its outcome are archived in `<
 | Parameter | Required | Description |
 | --- | --- | --- |
 | `project` | yes | Registered project identifier |
-| `timeout_seconds` | no | Default 240, maximum 600; `0` checks once; larger values are clamped to 600 |
+| `timeout_seconds` | no | Default 20, maximum 600; `0` checks once; larger values are clamped to 600 |
 | `ack_id` | no | ID of an executed `instruction` to acknowledge; idempotent for already-consumed IDs |
 
 The project must be registered (legacy directories may be backfilled on this first write). Only one waiter per project is allowed; another returns an error. A state or waiter lock that cannot be acquired within about five seconds gives an error before waiting.
@@ -420,7 +423,7 @@ Instructions are UTF-8 JSON lines in `<data_dir>/<project>/instructions.jsonl`; 
 Call:
 
 ```json
-{"project":"agent-notify","timeout_seconds":240}
+{"project":"agent-notify","timeout_seconds":20}
 ```
 
 An available instruction is returned as compact JSON in `content[0].text`:
@@ -467,7 +470,7 @@ python -m unittest discover -s tests -v
 node --test dsh-agent-notify/tests/dsh_agent_notify.test.mjs
 ```
 
-Verified locally with `python` 3.12.4, `py` 3.14.0, and DSH's bundled Node v24.22.3. The Python core has **171** tests and the optional plugin has **46** Node tests, using mock SMTP, a mock session controller, and temporary data directories; no real mail is sent and no live session is disturbed.
+Verified locally with `python` 3.12.4, `py` 3.14.0, and DSH's bundled Node v24.22.3. The Python core has **173** tests and the optional plugin has **46** Node tests, using mock SMTP, a mock session controller, and temporary data directories; no real mail is sent and no live session is disturbed.
 
 If `node` is not on PATH, use the Node bundled with DSH, for example:
 
@@ -475,7 +478,7 @@ If `node` is not on PATH, use the Node bundled with DSH, for example:
 & 'C:\path\to\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe' --test dsh-agent-notify/tests/dsh_agent_notify.test.mjs
 ```
 
-The Python core covers parameters, subject/body and truncation, config/error handling, SSL/STARTTLS/none flows, failure logging, JSON-RPC/stdout purity, rate limiting and archives, instruction reading and ack, cancellation/EOF, file locks, and the 0.3.0 registry, backfill, read-only list/status/doctor, CLI exit codes, wake-command isolation, tool-schema snapshot, and concurrent registry/instruction/notification behavior. The 0.3.1 tests cover the `setup` wizard: default and custom fields, hidden password input, existing-config confirmation and cancel, whole-file overwrite without a password backup, invalid-input retries, refusal on a non-interactive stdin, preserving the old config when a write fails or is interrupted, SMTP login success/auth failure/connection failure, error redaction, and tolerance when permission tightening fails (all with mock SMTP). The 0.4.1/0.5.0 tests cover the version string, the `doctor` marker, and the `test-mail` subcommand: sending one real test email without writing state, logs, or rate-limit records, with scrubbed failures.
+The Python core covers parameters, subject/body and truncation, config/error handling, SSL/STARTTLS/none flows, failure logging, JSON-RPC/stdout purity, rate limiting and archives, instruction reading and ack, cancellation/EOF, file locks, and the 0.3.0 registry, backfill, read-only list/status/doctor, CLI exit codes, wake-command isolation, tool-schema snapshot, and concurrent registry/instruction/notification behavior. The 0.3.1 tests cover the `setup` wizard: default and custom fields, hidden password input, existing-config confirmation and cancel, whole-file overwrite without a password backup, invalid-input retries, refusal on a non-interactive stdin, preserving the old config when a write fails or is interrupted, SMTP login success/auth failure/connection failure, error redaction, and tolerance when permission tightening fails (all with mock SMTP). The 0.4.1/0.5.0 tests cover the version string, the `doctor` marker, and the `test-mail` subcommand: sending one real test email without writing state, logs, or rate-limit records, with scrubbed failures. The 0.6.0 tests cover the 20-second default wait: the constant, the MCP tool schema default and description, the `_validate_wait_arguments` default, the CLI `wait` default and help, the default execution path reading the constant, and the synced `tools/list` snapshot, `doctor` reminder, and protocol template markers.
 
 The 46 plugin tests cover default-disabled config and the `paused` default, `dataDir`/project/session validation, conflicting mappings and the no-mapping warning, strict validation for the settings page; unclaimed-instruction collection, expiry/claimed/invalid filtering, partial lines and CRLF, corrupt state and unreadable files; message privacy and the startup-backlog hint text; idle-only waking, cooldown, the two-attempt limit and retry delay, busy sessions not consuming attempts, batch refresh and claim reset, redacted failure logging; multi-project isolation, one-time data-error notices, timer disposal, the `apply` lifecycle, volatile config hot-update with invalid updates keeping the last valid config; the read-only registered-projects route and registry reading rules; control suppression and lifting, startup backlog and the one-time hint, window budget and sliding-window cleanup; runtime state file strict validation, atomic writes, fail-closed on corrupt files or write failures, the pause switch and resume clearing; email settings reading (password only as `passwordSet`, never echoed, unknown keys preserved, Gmail defaults when missing), save validation preserving unknown keys, refusal to overwrite corrupt JSON, the `data_dir` mismatch notice; same-origin, `Content-Type`, and body-size checks plus authentication for `/agent-notify/email` and `/agent-notify/email/test`; `test-mail` not putting the password in arguments or environment and setting `PYTHONIOENCODING=utf-8`; and the manifest (`./client` export, `dsh.client` declaration, pause switch, no third-party dependencies) plus client email-section rendering.
 
@@ -539,7 +542,7 @@ Separately, the fixed `tools/list` `result` compact JSON (full schema for both t
 - The core has no GUI, notification queue, resend, remote push, or cross-machine sync.
 - The optional `dsh-agent-notify` depends on DeepSeek Harness 0.4.x host interfaces and may need adaptation when DSH is upgraded; it is not a general watcher. It only tries to wake an existing mapped idle session and does not guarantee the agent will act on the instruction. After two attempts on the same batch, it stops until the unclaimed-instruction set changes or the plugin restarts/reloads.
 - `wake_command` is only triggered explicitly by local CLI `instruct`; there is no resident watcher. Timed-out direct children are terminated, but descendants they spawn are not guaranteed to be stopped.
-- One waiter per project. Timeouts do not auto-retry; the caller decides whether to wait again.
+- One waiter per project. Timeouts do not auto-retry; the caller decides whether to wait again. The default wait is 20 seconds; the companion wake plugin can wake an idle session later.
 - Rate limiting and the project registry are local per data directory, not shared across machines.
 - Corrupt registry, state, or log files are reported and preserved rather than overwritten; recovery is manual or via a future version.
 - Binding a path only checks that the directory exists; it does not verify ownership or prevent directories from being referenced elsewhere.

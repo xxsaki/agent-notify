@@ -4,12 +4,12 @@
 
 Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：当 AI agent 完成任务、卡住、失败或需要人确认时，可以通过邮件把结果主动通知到外部收件人；项目负责人也可以通过本地指令通道给 agent 下达下一步指令，不必等人传话。
 
-当前版本为 **0.5.0**。它提供两个 MCP 工具：
+当前版本为 **0.6.0**。它提供两个 MCP 工具：
 
 - `notify`：发送邮件通知；可选绑定已登记项目，写入项目存档并返回通知编号。
 - `wait_instruction`：等待已登记项目的下一条负责人指令，并用 `ack_id` 确认已执行的指令。
 
-0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件 `dsh-agent-notify`，用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
+0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件 `dsh-agent-notify`，用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令；0.6.0 将 `wait_instruction` 的默认等待从 240 秒改为 20 秒（上限 600 秒与显式 `timeout_seconds` 不变，CLI `wait`、`doctor` 提醒与协作协议同步，配合唤醒插件可让空闲会话被直接叫醒）。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
 
 ## 适用场景
 
@@ -191,6 +191,7 @@ python agent_notify.py instruct my-project --text-file C:\notes\instruction.txt 
 python agent_notify.py notify --project my-project --task "完成测试" --status done --summary "全部测试通过" --details "165 项" --next "等待复核"
 
 # 等待/确认指令（stdout 与 MCP 工具返回文本一致：紧凑 JSON）
+python agent_notify.py wait my-project                      # 默认等待 20 秒
 python agent_notify.py wait my-project --timeout 30
 python agent_notify.py wait my-project --timeout 0 --ack-id instr-20270101-193000-a1b2c3
 
@@ -213,7 +214,7 @@ python agent_notify.py unregister my-project
 - 失败信息会说明项目数据目录、`instructions.jsonl` 或协议片段是否可能已经写入，以及能否直接重试（重复执行是安全的）。
 - `unregister` 只从登记表移除项目，不删除项目数据、指令、日志或 `AGENTS.md`。
 
-写入的协议会告诉该项目的 agent：用指定 `project` 标识调用 `wait_instruction` 与 `notify`，收到 `instruction` 后执行并 ack，`wait_user`/`stop` 立即停止，超时后最多续等两次，未获明确批准不 commit/push/建远程仓库，不读取 `config.json`，不把敏感信息写进通知。该片段只是协作提示；是否遵守取决于 agent 和项目自身规则，需要人按项目情况复核。
+写入的协议会告诉该项目的 agent：用指定 `project` 标识调用 `wait_instruction` 与 `notify`，收到 `instruction` 后执行并 ack，`wait_user`/`stop` 立即停止；每次等待默认 20 秒，超时后最多续等两次（约 1 分钟），仍无指令就停下报告；未获明确批准不 commit/push/建远程仓库，不读取 `config.json`，不把敏感信息写进通知。该片段只是协作提示；是否遵守取决于 agent 和项目自身规则，需要人按项目情况复核。已登记项目的 `AGENTS.md` 片段不会自动更新（已有开始标记即跳过）；需要新片段时可手动更新，或删掉旧片段后重新 `register`。
 
 ### 唤醒命令 `wake_command`
 
@@ -275,9 +276,9 @@ python agent_notify.py unregister my-project
 
 ### 客户端工具超时设置
 
-`wait_instruction` 默认等待 240 秒，最长可传入 600 秒。DeepSeek Harness 的 MCP 连接器默认每次工具调用只等 60,000 毫秒（60 秒），因此长等待可能先被客户端超时掐断，而不是由 server 返回 `timeout`。应把 DSH 对这个 MCP 服务器的工具调用超时设为大于 600 秒，例如 `660000` 毫秒。
+`wait_instruction` 默认等待 20 秒，最长可传入 600 秒。DeepSeek Harness 的 MCP 连接器默认每次工具调用只等 60,000 毫秒（60 秒），默认的 20 秒已在这个范围内，不会再被默认客户端超时掐断。只有显式传入更长的 `timeout_seconds`（例如 240 秒或 600 秒）时，才需要把 DSH 对这个 MCP 服务器的工具调用超时设为大于 600 秒，例如 `660000` 毫秒。
 
-在 DSH 当前 profile 的 `cordis.patch.yml` 中，为 `agent-notify` 这一条 MCP 配置加上 `toolCallTimeoutMs: 660000`。完整条目示例（启动命令和脚本路径按本机情况修改）：
+在 DSH 当前 profile 的 `cordis.patch.yml` 中，为 `agent-notify` 这一条 MCP 配置加上 `toolCallTimeoutMs: 660000`（仅在需要显式长等待时）。完整条目示例（启动命令和脚本路径按本机情况修改）：
 
 ```yaml
 - insert:
@@ -295,7 +296,7 @@ python agent_notify.py unregister my-project
 
 如果已经通过 DSH 界面添加过 `agent-notify`，只需在该条目的 `config` 下增加 `toolCallTimeoutMs: 660000`，不要重复添加服务器。保存后停用再启用连接器，确认工具列表仍可见。
 
-其他 MCP 客户端没有统一的超时字段名。请查看各自文档中的工具调用超时设置，将其设为大于 600 秒（例如 660 秒）。如果客户端把单次工具调用超时固定为 60 秒且无法配置，就只能使用不超过该限制的 `timeout_seconds`，或者不要在该客户端使用长等待。其他支持 stdio MCP 的客户端通常可用如下配置，具体字段名以客户端文档为准：
+其他 MCP 客户端没有统一的超时字段名。如果显式使用较长等待，请查看各自文档中的工具调用超时设置，将其设为大于 600 秒（例如 660 秒）。如果客户端把单次工具调用超时固定为 60 秒且无法配置，默认的 20 秒仍可用；显式 `timeout_seconds` 则不应超过该限制。其他支持 stdio MCP 的客户端通常可用如下配置，具体字段名以客户端文档为准：
 
 ```json
 {
@@ -374,6 +375,8 @@ v0.4.1 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：
 
 v0.5.0 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：桌面 GUI 通过 Electron 内的 DSH Web 服务以 POST 保存邮件设置、发送测试邮件成功（验证 Electron IPC POST 兼容）；用临时 `config.json`、本机假 SMTP 与哨兵授权码验证了保存后发信/收件邮箱生效、保留未知键、损坏 JSON（带 BOM）拒绝覆盖、测试邮件到达 2 个收件人、连接失败返回脱敏错误且不泄露授权码、`data_dir` 不一致只提示；测试发信未创建数据目录或日志；全程未读取真实 `config.json`、未改动真实映射，临时探针资产已清理。Node 测试 46 项、Python 测试 171 项通过。
 
+v0.6.0 在同一 Windows、时区 +09:00 环境做了隔离实测：临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG` 与临时登记项目 `tmp-wait20`（未绑定路径）。MCP stdio 服务版本 0.6.0，`tools/list` 的 `wait_instruction` schema `timeout_seconds` 默认值为 20、描述为「至多等 20 秒（上限 600）」；`tools/call wait_instruction` 只传 `project` 时约 20.0 秒返回 `{"status":"timeout"}`（未被截断），显式 `timeout_seconds: 0` 约 0.00 秒返回；CLI `wait tmp-wait20` 约 20.1 秒、`--timeout 1` 约 1.1 秒、`--timeout 0` 约 0.1 秒，均返回 `{"status":"timeout"}`；`doctor --no-network` 退出码 0，输出「默认等待 20 秒」「上限 600 秒」「toolCallTimeoutMs: 660000」提醒与版本 0.6.0。未读取真实 `config.json`、未改动真实数据目录与映射，临时资产已清理。Node 测试 46 项、Python 测试 173 项通过。
+
 要停用插件，在 DSH 插件页关闭它的开关或打开暂停开关即可；要移除，选卸载/删除插件并确认 profile 中不再有 `agent-notify-wake` 配置。删除插件不会删除核心项目数据。
 
 ## 工具：`notify`
@@ -435,7 +438,7 @@ v0.5.0 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：
 | 参数 | 必填 | 说明 |
 |---|---|---|
 | `project` | 是 | 已登记的项目标识 |
-| `timeout_seconds` | 否 | 本次最多等待秒数，默认 240，最大 600；`0` 只检查一次不等待；超过 600 按 600 处理 |
+| `timeout_seconds` | 否 | 本次最多等待秒数，默认 20，最大 600；`0` 只检查一次不等待；超过 600 按 600 处理 |
 | `ack_id` | 否 | 要确认的指令 ID；确认已执行的 `instruction`，对已消费 ID 幂等 |
 
 项目必须已登记（或 `projects.json` 缺失时所在的旧项目可按自动补登记规则识别）。0.3.0 的 `wait_instruction` 不会对未登记项目自动登记。同一个项目同时只允许一个等待者，重复等待返回错误；状态文件锁或等待锁等待超过约 5 秒返回错误，本次不执行。
@@ -468,7 +471,7 @@ v0.5.0 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：
 ```json
 {
   "project": "agent-notify",
-  "timeout_seconds": 240
+  "timeout_seconds": 20
 }
 ```
 
@@ -485,7 +488,7 @@ v0.5.0 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：
 ```json
 {
   "project": "agent-notify",
-  "timeout_seconds": 240,
+  "timeout_seconds": 20,
   "ack_id": "20270101-001"
 }
 ```
@@ -528,7 +531,7 @@ python -m unittest discover -s tests -v
 node --test dsh-agent-notify/tests/dsh_agent_notify.test.mjs
 ```
 
-本机已实测的命令与版本：`python` 3.12.4、`py` 3.14.0 和 DSH 自带 Node v24.22.3；安装后请以自己环境的版本为准。Python 核心测试共 **171** 项，可选插件另有 **46** 项 Node 测试；使用模拟 SMTP、模拟会话控制器和临时数据目录，不会真实发送邮件或打扰真实会话。
+本机已实测的命令与版本：`python` 3.12.4、`py` 3.14.0 和 DSH 自带 Node v24.22.3；安装后请以自己环境的版本为准。Python 核心测试共 **173** 项，可选插件另有 **46** 项 Node 测试；使用模拟 SMTP、模拟会话控制器和临时数据目录，不会真实发送邮件或打扰真实会话。
 
 如果系统 PATH 中没有 `node`，可以使用 DSH 安装目录中的 Node，例如：
 
@@ -543,6 +546,7 @@ Python 核心测试覆盖：
 - 0.3.0 的项目登记/取消登记/只读列表与状态、自动补登记仅一次、协议片段追加与幂等、`instruct` 唤醒命令隔离与容错、`doctor` 只读与联网登录探测、CLI 退出码与输出、MCP 工具 schema 快照锁定，以及多项目并发等待/通知、并发写入与并发登记。
 - 0.3.1 的 `setup` 交互式向导：默认与自定义字段、隐藏密码输入、已有配置确认与取消、整份覆盖且不备份旧密码、非法输入重试、非交互终端拒绝写入、写入失败保留旧配置、SMTP 登录成功/认证失败/连接失败、错误脱敏和权限收紧失败容错（全部使用模拟 SMTP）。
 - 0.4.1 / 0.5.0 的版本号、`doctor` 标记与 `test-mail` 子命令：真实发送一封测试邮件但不写状态、日志或限流记录，失败脱敏。
+- 0.6.0 的默认等待 20 秒：常量、MCP 工具 schema 默认值与描述、`_validate_wait_arguments` 缺省值、CLI `wait` 默认与帮助、缺省执行路径读取常量，以及 `tools/list` 快照、`doctor` 提醒与协议模板标记同步。
 
 `dsh-agent-notify` 的 46 项 Node 测试覆盖：
 

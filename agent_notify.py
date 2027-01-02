@@ -28,7 +28,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"
@@ -50,7 +50,7 @@ DEFAULT_SMTP_HOST = "smtp.gmail.com"
 DEFAULT_SMTP_PORT = 465
 DEFAULT_SMTP_SECURITY = "ssl"
 DEFAULT_CONFIG_DATA_DIR = "~/agent-notify-data"
-WAIT_DEFAULT_SECONDS = 240
+WAIT_DEFAULT_SECONDS = 20
 WAIT_MAX_SECONDS = 600
 STATE_LOCK_TIMEOUT_SECONDS = 5.0
 RATE_LIMIT_WINDOW_SECONDS = 300
@@ -115,7 +115,7 @@ TOOL_DEFINITION: dict[str, Any] = {
 WAIT_TOOL_DEFINITION: dict[str, Any] = {
     "name": WAIT_TOOL_NAME,
     "description": (
-        "等待项目指令：有则立即返回，否则至多等 240 秒（上限 600）。"
+        "等待项目指令：有则立即返回，否则至多等 20 秒（上限 600）。"
         "instruction 执行后带 ack_id；wait_user/stop 返回即停，无需 ack。"
         "同 id 只执行一次；reply_to 不符即停；超时不自动重试。"
     ),
@@ -131,7 +131,7 @@ WAIT_TOOL_DEFINITION: dict[str, Any] = {
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 600,
-                "default": 240,
+                "default": 20,
                 "description": "本次最多等待秒数；0 只查不等待；超过 600 按 600 处理",
             },
             "ack_id": {
@@ -1420,7 +1420,7 @@ def _protocol_snippet(project: str) -> str:
         f"- 本项目在 Agent Notify 中的 `project` 标识为：`{project}`。",
         "- 新会话开始时，先调用 `wait_instruction`（`project` 填本标识，`timeout_seconds=0`）检查是否有预置指令；有则按指令执行，无则正常开工。",
         "- 任务完成、卡住、失败或有问题时，调用 `notify` 通知（`project` 填本标识），随后调用 `wait_instruction` 等待指导。",
-        "- 收到 `instruction` 后执行，并在下一次 `wait_instruction` 调用中带 `ack_id` 确认；`wait_user` / `stop` 返回即停，无需 ack；同一条指令只执行一次；超时后最多续等 2 次。",
+        "- 收到 `instruction` 后执行，并在下一次 `wait_instruction` 调用中带 `ack_id` 确认；`wait_user` / `stop` 返回即停，无需 ack；同一条指令只执行一次；每次等待默认 20 秒，超时后最多续等 2 次（约 1 分钟）；仍无指令就停下报告，不要无限续等。",
         "- 未获得明确批准，不执行 commit、push、创建远程仓库等操作。",
         "- 不读取 `config.json`；不把密码、账号、密钥等敏感信息写入通知内容。",
         PROTOCOL_END_MARKER,
@@ -2618,7 +2618,7 @@ def run_doctor(
                     )
 
     lines.append(
-        "[提醒] wait_instruction 默认等待 240 秒，请确认 MCP 客户端工具超时 >600 秒；"
+        "[提醒] wait_instruction 默认等待 20 秒；如显式传入更长 timeout_seconds（上限 600 秒），请确认 MCP 客户端工具超时 >600 秒；"
         "DeepSeek Harness 可设置 toolCallTimeoutMs: 660000"
         "（本项只提醒，不探测客户端配置）。"
     )
@@ -3079,8 +3079,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "--timeout-seconds",
         dest="timeout_seconds",
         type=int,
-        default=240,
-        help="等待秒数（默认 240，最大 600）",
+        default=WAIT_DEFAULT_SECONDS,
+        help="等待秒数（默认 20，最大 600）",
     )
     wait.add_argument("--ack-id", help="确认已执行完的指令 ID")
 
@@ -3271,15 +3271,15 @@ def _probe_wait(
             is_error=True,
         )
 
-    timeout = arguments.get("timeout_seconds", 240)
+    timeout = arguments.get("timeout_seconds", WAIT_DEFAULT_SECONDS)
     if isinstance(timeout, bool) or not isinstance(timeout, int) or timeout < 0:
         _probe_log("invalid_timeout", request_id=request_id)
         return text_result(
             "参数错误：timeout_seconds 须为不小于 0 的整数。", is_error=True
         )
-    clamped = timeout > 600
+    clamped = timeout > WAIT_MAX_SECONDS
     if clamped:
-        timeout = 600
+        timeout = WAIT_MAX_SECONDS
 
     _probe_log(
         "wait_start",
