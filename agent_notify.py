@@ -28,7 +28,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"
@@ -2463,6 +2463,42 @@ def execute_notify(
     )
 
 
+def execute_test_mail(
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    sent_at: dt.datetime | None = None,
+) -> str:
+    """发送一封真实的测试邮件。
+
+    只读取配置并调用邮件通道发送：不创建目录，不写 state.json、log.md、
+    限流记录或失败日志，也不生成通知编号。失败时抛出 ToolError，消息
+    已由通道层脱敏。
+    """
+
+    path = Path(config_path) if config_path is not None else resolve_config_path()
+    config = load_config(path)
+    channel = create_channel(config)
+    notification = Notification(
+        task="Agent Notify 邮箱配置测试",
+        status="question",
+        summary="这是一封来自 Agent Notify 的测试邮件：如果你收到它，说明当前邮箱配置可用。",
+        sent_at=_now_aware(sent_at),
+        details=(
+            "由设置页「发送测试邮件」或命令行 test-mail 触发；"
+            "不会写入项目状态、项目日志或限流记录。"
+        ),
+    )
+    try:
+        result = channel.send(notification)
+    except ChannelSendError as exc:
+        raise ToolError(f"测试发信失败：{exc}") from None
+    return (
+        "测试邮件已发送。收件人："
+        + "、".join(result.recipients)
+        + f"；标题：{result.subject}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # v0.3.0 doctor 与 CLI
 
@@ -3057,6 +3093,10 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "setup",
         help="交互式生成 config.json（密码隐藏输入；写入后测试 SMTP 登录）",
     )
+    sub.add_parser(
+        "test-mail",
+        help="发送一封真实的测试邮件（不写状态、日志与限流记录）",
+    )
     return parser
 
 
@@ -3100,6 +3140,9 @@ def _dispatch_cli(args: argparse.Namespace) -> tuple[int, str]:
 
     if command == "doctor":
         return run_doctor(no_network=args.no_network)
+
+    if command == "test-mail":
+        return 0, execute_test_mail()
 
     if command == "notify":
         notify_arguments: dict[str, Any] = {

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import { registerHooks } from 'node:module';
 import os from 'node:os';
@@ -69,6 +70,15 @@ const {
   WakeMonitor,
   writeWakeState,
   apply,
+  resolveCorePaths,
+  readEmailSettings,
+  saveEmailSettings,
+  runEmailTestSend,
+  createEmailHandler,
+  createEmailTestHandler,
+  EMAIL_ROUTE,
+  EMAIL_TEST_ROUTE,
+  EMAIL_BODY_LIMIT,
 } = await import('../index.js');
 
 const NOW = Date.parse('2027-01-02T03:00:00+09:00');
@@ -644,7 +654,7 @@ test('apply registers one effect only for a valid active configuration and clean
 test('package manifest exports localized metadata, the icon, the patch, and the client entry', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-agent-notify');
-  assert.equal(pkg.version, '0.4.1');
+  assert.equal(pkg.version, '0.5.0');
   assert.equal(pkg.private, true);
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.exports['.'], './index.js');
@@ -681,10 +691,10 @@ test('package manifest exports localized metadata, the icon, the patch, and the 
   assert.ok(patch.includes('enabled: false'));
   assert.ok(patch.includes('paused: false'));
   const source = fs.readFileSync(path.join(PACKAGE_DIR, 'index.js'), 'utf8');
-  assert.equal(source.includes('config.json'), false);
+  assert.ok(source.includes('createEmailHandler'));
   assert.ok(source.includes('loader/volatile-update'));
   const client = fs.readFileSync(path.join(PACKAGE_DIR, 'client.js'), 'utf8');
-  assert.equal(client.includes('config.json'), false);
+  assert.ok(client.includes("type: 'password'"));
   assert.ok(client.includes("id: 'dsh-agent-notify'"));
   assert.ok(client.includes("key: 'dsh-agent-notify#agent-notify-wake'"));
   assert.ok(client.includes("ROW_ID = 'agent-notify-wake'"));
@@ -803,18 +813,20 @@ test('apply registers a read-only route that reflects the live data directory', 
   const config = Config({ enabled: true, dataDir, projects: {} });
   apply(ctx, config);
 
-  assert.equal(registered.length, 1);
-  assert.equal(registered[0].kind, 'exact');
-  assert.equal(registered[0].path, '/agent-notify/projects');
-  const first = await registered[0].resource();
+  assert.equal(registered.length, 3);
+  const projectsRoute = registered.find((route) => route.path === '/agent-notify/projects');
+  assert.ok(projectsRoute, 'projects route registered');
+  assert.equal(projectsRoute.kind, 'exact');
+  assert.equal(projectsRoute.path, '/agent-notify/projects');
+  const first = await projectsRoute.resource();
   assert.equal(first.status, 200);
   assert.equal(first.headers.get('cache-control'), 'no-store');
   assert.deepEqual(await first.json(), { ok: true, projects: ['demo'] });
 
   config.dataDir[Symbol.for('cosmokit.volatile.write')](path.join(root, 'other-data'));
-  const second = await registered[0].resource();
+  const second = await projectsRoute.resource();
   assert.deepEqual(await second.json(), { ok: true, projects: [] });
-  assert.equal(registered.length, 1);
+  assert.equal(registered.length, 3);
 });
 
 test('readRegisteredProjects mirrors the core registry rules and never offers corrupt registries', (t) => {
@@ -1373,5 +1385,526 @@ test('the settings page exposes a pause switch next to enable', () => {
   assert.ok(client.includes('已暂停自动唤醒 — 点击恢复'));
   assert.ok(client.includes('未暂停自动唤醒 — 点击暂停'));
   assert.ok(client.includes('已恢复自动唤醒（已清除抑制、积压与预算）'));
-  assert.equal(client.includes('config.json'), false);
+  assert.ok(client.includes("type: 'password'"));
+  assert.ok(client.includes('邮件通知（核心 config.json）'));
+  assert.ok(client.includes(EMAIL_ROUTE));
+  assert.ok(client.includes(EMAIL_TEST_ROUTE));
+});
+
+function makeReqRes({ method = 'GET', headers = {}, body, rawBody } = {}) {
+  const req = new EventEmitter();
+  req.method = method;
+  req.url = '/';
+  req.headers = {};
+  for (const [key, value] of Object.entries(headers)) req.headers[key.toLowerCase()] = value;
+  req.destroy = () => {};
+  req.resume = () => {};
+  const res = {
+    statusCode: 0,
+    headers: {},
+    chunks: [],
+    ended: false,
+    writeHead(status, values) {
+      this.statusCode = status;
+      Object.assign(this.headers, values || {});
+    },
+    setHeader(key, value) {
+      this.headers[key.toLowerCase()] = value;
+    },
+    end(chunk) {
+      if (chunk !== undefined) this.chunks.push(String(chunk));
+      this.ended = true;
+    },
+  };
+  const payload = rawBody !== undefined ? rawBody : body !== undefined ? JSON.stringify(body) : undefined;
+  queueMicrotask(() => {
+    if (payload !== undefined) req.emit('data', Buffer.from(payload, 'utf8'));
+    req.emit('end');
+  });
+  return { req, res };
+}
+
+async function callHandler(handler, options = {}) {
+  const { req, res } = makeReqRes(options);
+  await handler(req, res);
+  const text = res.chunks.join('');
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    // Leave json as null for non-JSON bodies.
+  }
+  return { status: res.statusCode, headers: res.headers, text, json };
+}
+
+function fakeChild() {
+  const child = new EventEmitter();
+  child.stdout = new EventEmitter();
+  child.stderr = new EventEmitter();
+  child.killed = false;
+  child.kill = () => {
+    child.killed = true;
+  };
+  return child;
+}
+
+test('resolveCorePaths honors overrides and AGENT_NOTIFY_CONFIG', (t) => {
+  const { root } = makeTemp(t);
+  const defaults = resolveCorePaths({}, {});
+  assert.equal(defaults.ok, true);
+  assert.equal(defaults.configPath, path.resolve(PACKAGE_DIR, '..', 'config.json'));
+  assert.equal(defaults.scriptPath, path.resolve(PACKAGE_DIR, '..', 'agent_notify.py'));
+
+  const override = path.join(root, 'cfg', 'custom.json');
+  const resolved = resolveCorePaths({ coreConfigPath: override }, {});
+  assert.equal(resolved.ok, true);
+  assert.equal(resolved.configPath, override);
+  assert.equal(resolved.scriptPath, path.resolve(PACKAGE_DIR, '..', 'agent_notify.py'));
+
+  const envConfig = path.join(root, 'env.json');
+  const fromEnv = resolveCorePaths({}, { AGENT_NOTIFY_CONFIG: envConfig });
+  assert.equal(fromEnv.ok, true);
+  assert.equal(fromEnv.configPath, envConfig);
+
+  const invalid = resolveCorePaths({ coreConfigPath: 'bad\u0000path' }, {});
+  assert.equal(invalid.ok, false);
+});
+
+test('readEmailSettings never returns the stored SMTP password', (t) => {
+  const { root, dataDir } = makeTemp(t);
+  const configPath = path.join(root, 'config.json');
+  const config = { coreConfigPath: configPath, dataDir };
+
+  const missing = readEmailSettings(config, {});
+  assert.equal(missing.ok, true);
+  assert.equal(missing.exists, false);
+  assert.equal(missing.configured, false);
+  assert.equal(missing.passwordSet, false);
+  assert.equal(missing.smtpHost, 'smtp.gmail.com');
+  assert.equal(missing.smtpPort, 465);
+  assert.equal(missing.smtpSecurity, 'ssl');
+
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({
+      channel: 'email',
+      username: 'a@example.com',
+      from: 'a@example.com',
+      to: ['b@example.com'],
+      password: 'Stored-SECRET-Password',
+      smtp_host: 'smtp.example.com',
+      smtp_port: 587,
+      smtp_security: 'starttls',
+      data_dir: 'other-data',
+    }),
+    'utf8',
+  );
+  const settings = readEmailSettings(config, {});
+  assert.equal(settings.ok, true);
+  assert.equal(settings.exists, true);
+  assert.equal(settings.configured, true);
+  assert.equal(settings.passwordSet, true);
+  assert.equal(settings.from, 'a@example.com');
+  assert.deepEqual(settings.to, ['b@example.com']);
+  assert.equal(settings.smtpHost, 'smtp.example.com');
+  assert.equal(settings.smtpPort, 587);
+  assert.equal(settings.smtpSecurity, 'starttls');
+  assert.equal(settings.usernameMatchesFrom, true);
+  assert.equal(settings.dataDirMatchesPlugin, false);
+  assert.equal('password' in settings, false);
+  assert.equal(JSON.stringify(settings).includes('Stored-SECRET-Password'), false);
+
+  fs.writeFileSync(configPath, '{broken', 'utf8');
+  const broken = readEmailSettings(config, {});
+  assert.equal(broken.ok, false);
+  assert.equal(JSON.stringify(broken).includes('Stored-SECRET-Password'), false);
+
+  fs.writeFileSync(configPath, JSON.stringify({ channel: 'sms', password: 'x' }), 'utf8');
+  const wrongChannel = readEmailSettings(config, {});
+  assert.equal(wrongChannel.ok, false);
+  assert.ok(wrongChannel.error.includes('channel'));
+});
+
+test('saveEmailSettings creates config.json with defaults and keeps the password write-only', (t) => {
+  const { root, dataDir } = makeTemp(t);
+  const configPath = path.join(root, 'config.json');
+  const config = { coreConfigPath: configPath, dataDir };
+  const result = saveEmailSettings(
+    config,
+    {
+      from: 'sender@example.com',
+      to: 'one@example.com, two@example.com，ONE@example.com',
+      password: 'App-SECRET-Password',
+    },
+    {},
+  );
+  assert.equal(result.ok, true, JSON.stringify(result));
+  assert.equal(result.passwordSet, true);
+  assert.equal(JSON.stringify(result).includes('App-SECRET-Password'), false);
+  const saved = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.equal(saved.channel, 'email');
+  assert.equal(saved.username, 'sender@example.com');
+  assert.equal(saved.from, 'sender@example.com');
+  assert.deepEqual(saved.to, ['one@example.com', 'two@example.com']);
+  assert.equal(saved.password, 'App-SECRET-Password');
+  assert.equal(saved.smtp_host, 'smtp.gmail.com');
+  assert.equal(saved.smtp_port, 465);
+  assert.equal(saved.smtp_security, 'ssl');
+  assert.equal(saved.data_dir, dataDir);
+  assert.deepEqual(saved.wake_command, []);
+});
+
+test('saveEmailSettings updates an existing config while preserving unknown keys and the stored password', (t) => {
+  const { root, dataDir } = makeTemp(t);
+  const configPath = path.join(root, 'config.json');
+  const config = { coreConfigPath: configPath, dataDir };
+  const original = {
+    channel: 'email',
+    smtp_host: 'smtp.example.com',
+    smtp_port: 587,
+    smtp_security: 'starttls',
+    username: 'old@example.com',
+    from: 'old@example.com',
+    to: ['old@example.com'],
+    password: 'Old-SECRET-Password',
+    data_dir: path.join(root, 'core-data'),
+    wake_command: ['python', 'wake.py'],
+    custom_flag: true,
+  };
+  fs.writeFileSync(configPath, JSON.stringify(original, null, 2), 'utf8');
+  const result = saveEmailSettings(
+    config,
+    { from: 'new@example.com', to: ['a@example.com', 'b@example.com'] },
+    {},
+  );
+  assert.equal(result.ok, true, JSON.stringify(result));
+  const saved = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.equal(saved.password, 'Old-SECRET-Password');
+  assert.equal(saved.username, 'new@example.com');
+  assert.equal(saved.from, 'new@example.com');
+  assert.deepEqual(saved.to, ['a@example.com', 'b@example.com']);
+  assert.equal(saved.smtp_host, 'smtp.example.com');
+  assert.equal(saved.smtp_port, 587);
+  assert.equal(saved.smtp_security, 'starttls');
+  assert.equal(saved.data_dir, path.join(root, 'core-data'));
+  assert.deepEqual(saved.wake_command, ['python', 'wake.py']);
+  assert.equal(saved.custom_flag, true);
+  assert.equal(result.passwordSet, true);
+  assert.equal(JSON.stringify(result).includes('Old-SECRET-Password'), false);
+
+  const updated = saveEmailSettings(
+    config,
+    { from: 'new@example.com', to: ['a@example.com'], password: 'New-SECRET-Password' },
+    {},
+  );
+  assert.equal(updated.ok, true, JSON.stringify(updated));
+  assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).password, 'New-SECRET-Password');
+});
+
+test('saveEmailSettings refuses invalid input and corrupt files without modifying config.json', (t) => {
+  const { root, dataDir } = makeTemp(t);
+  const configPath = path.join(root, 'config.json');
+  const config = { coreConfigPath: configPath, dataDir };
+  const cases = [
+    [{ from: '', to: ['a@example.com'], password: 'x' }, '发信邮箱'],
+    [{ from: 'bad', to: ['a@example.com'], password: 'x' }, '发信邮箱格式不正确'],
+    [{ from: 'a@example.com', to: [], password: 'x' }, '请至少填写一个收件邮箱'],
+    [{ from: 'a@example.com', to: ['bad'], password: 'x' }, '收件邮箱格式不正确'],
+    [{ from: 'a@example.com', to: ['a@example.com'] }, '请填写 SMTP 授权码'],
+    [{ from: 'a@example.com', to: ['a@example.com'], password: 'x', smtpPort: 0 }, 'SMTP 端口'],
+    [{ from: 'a@example.com', to: ['a@example.com'], password: 'x', smtpPort: 70000 }, 'SMTP 端口'],
+    [{ from: 'a@example.com', to: ['a@example.com'], password: 'x', smtpSecurity: 'tls' }, 'SMTP 加密方式'],
+    [{ from: 'a@example.com', to: ['a@example.com'], password: 'x', smtpHost: 'bad host' }, 'SMTP 服务器'],
+    [{ from: 'a@example.com', to: ['a@example.com'], password: 'bad\npass' }, 'SMTP 授权码'],
+  ];
+  for (const [input, needle] of cases) {
+    const result = saveEmailSettings(config, input, {});
+    assert.equal(result.ok, false);
+    assert.ok(result.error.includes(needle), result.error);
+    assert.equal(fs.existsSync(configPath), false);
+  }
+  fs.writeFileSync(configPath, '{broken', 'utf8');
+  const corrupt = saveEmailSettings(
+    config,
+    { from: 'a@example.com', to: ['a@example.com'], password: 'x' },
+    {},
+  );
+  assert.equal(corrupt.ok, false);
+  assert.ok(corrupt.error.includes('不是合法 JSON'));
+  assert.equal(fs.readFileSync(configPath, 'utf8'), '{broken');
+  fs.writeFileSync(configPath, JSON.stringify({ channel: 'sms', password: 'x' }), 'utf8');
+  const wrongChannel = saveEmailSettings(
+    config,
+    { from: 'a@example.com', to: ['a@example.com'], password: 'x' },
+    {},
+  );
+  assert.equal(wrongChannel.ok, false);
+  assert.ok(wrongChannel.error.includes('channel'));
+  assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).channel, 'sms');
+  const leftovers = fs.readdirSync(root).filter((name) => name.endsWith('.tmp'));
+  assert.deepEqual(leftovers, []);
+});
+
+test('the email settings handler serves redacted settings and enforces same-origin JSON POST', async (t) => {
+  const { root, dataDir } = makeTemp(t);
+  const configPath = path.join(root, 'config.json');
+  const config = { coreConfigPath: configPath, dataDir };
+  const logs = [];
+  const handler = createEmailHandler(config, {
+    env: {},
+    log: (level, message) => logs.push(`${level}:${message}`),
+  });
+  const empty = await callHandler(handler, { method: 'GET' });
+  assert.equal(empty.status, 200);
+  assert.equal(empty.json.ok, true);
+  assert.equal(empty.json.exists, false);
+
+  const save = await callHandler(handler, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      host: '127.0.0.1:56359',
+      origin: 'http://127.0.0.1:56359',
+    },
+    body: {
+      from: 'sender@example.com',
+      to: 'recv@example.com',
+      password: 'App-SECRET-Password',
+      smtpHost: 'smtp.example.com',
+      smtpPort: '587',
+      smtpSecurity: 'starttls',
+    },
+  });
+  assert.equal(save.status, 200, save.text);
+  assert.equal(save.json.ok, true);
+  assert.equal(save.text.includes('App-SECRET-Password'), false);
+  assert.equal(logs.some((line) => line.includes('App-SECRET-Password')), false);
+  const saved = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+  assert.equal(saved.password, 'App-SECRET-Password');
+  assert.equal(saved.smtp_port, 587);
+
+  const read = await callHandler(handler, { method: 'GET' });
+  assert.equal(read.status, 200);
+  assert.equal(read.json.passwordSet, true);
+  assert.equal(read.text.includes('App-SECRET-Password'), false);
+
+  const cross = await callHandler(handler, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      host: '127.0.0.1:56359',
+      origin: 'http://evil.example',
+    },
+    body: { from: 'evil@example.com', to: 'x@example.com', password: 'y' },
+  });
+  assert.equal(cross.status, 403);
+  assert.equal(JSON.parse(fs.readFileSync(configPath, 'utf8')).from, 'sender@example.com');
+
+  const plain = await callHandler(handler, {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain', host: '127.0.0.1:56359' },
+    body: { from: 'a@example.com' },
+  });
+  assert.equal(plain.status, 415);
+
+  const tooBig = await callHandler(handler, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', host: '127.0.0.1:56359' },
+    rawBody: JSON.stringify({ pad: 'x'.repeat(EMAIL_BODY_LIMIT + 10) }),
+  });
+  assert.equal(tooBig.status, 413);
+
+  const badJson = await callHandler(handler, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', host: '127.0.0.1:56359' },
+    rawBody: '{not json',
+  });
+  assert.equal(badJson.status, 400);
+
+  const notObject = await callHandler(handler, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', host: '127.0.0.1:56359' },
+    body: ['a'],
+  });
+  assert.equal(notObject.status, 400);
+
+  const invalid = await callHandler(handler, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', host: '127.0.0.1:56359' },
+    body: { from: 'bad', to: 'a@example.com', password: 'x' },
+  });
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.json.ok, false);
+
+  const wrongMethod = await callHandler(handler, { method: 'DELETE' });
+  assert.equal(wrongMethod.status, 405);
+});
+
+test('the email test handler runs the core test-mail command without secrets in argv or env', async (t) => {
+  const { root, dataDir } = makeTemp(t);
+  const configPath = path.join(root, 'config.json');
+  const config = { coreConfigPath: configPath, dataDir };
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ channel: 'email', password: 'App-SECRET-Password' }),
+    'utf8',
+  );
+  const spawns = [];
+  const child = fakeChild();
+  const spawnImpl = (command, args, options) => {
+    spawns.push({ command, args, options });
+    setImmediate(() => {
+      child.stdout.emit(
+        'data',
+        '测试邮件已发送。收件人：a@example.com；标题：[question] Agent Notify 邮箱配置测试\n',
+      );
+      child.emit('close', 0, null);
+    });
+    return child;
+  };
+  const logs = [];
+  const handler = createEmailTestHandler(config, {
+    env: { PATH: 'C:\\Python' },
+    log: (level, message) => logs.push(`${level}:${message}`),
+    spawnImpl,
+  });
+  const response = await callHandler(handler, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      host: '127.0.0.1:56359',
+      origin: 'http://127.0.0.1:56359',
+    },
+    body: {},
+  });
+  assert.equal(response.status, 200, response.text);
+  assert.equal(response.json.ok, true);
+  assert.ok(response.json.message.includes('测试邮件已发送'));
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].command, 'python');
+  assert.deepEqual(spawns[0].args, [
+    path.resolve(PACKAGE_DIR, '..', 'agent_notify.py'),
+    'test-mail',
+  ]);
+  assert.equal(spawns[0].options.env.AGENT_NOTIFY_CONFIG, configPath);
+  assert.equal(spawns[0].options.env.PYTHONIOENCODING, 'utf-8');
+  assert.equal(spawns[0].options.shell, false);
+  assert.equal(JSON.stringify(spawns[0]).includes('App-SECRET-Password'), false);
+  assert.equal(response.text.includes('App-SECRET-Password'), false);
+  assert.ok(logs.includes('info:测试邮件已发送。'));
+
+  const wrong = await callHandler(handler, { method: 'GET' });
+  assert.equal(wrong.status, 405);
+  const cross = await callHandler(handler, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      host: '127.0.0.1:56359',
+      origin: 'http://evil.example',
+    },
+    body: {},
+  });
+  assert.equal(cross.status, 403);
+  const plain = await callHandler(handler, {
+    method: 'POST',
+    headers: { 'content-type': 'text/plain', host: '127.0.0.1:56359' },
+    body: {},
+  });
+  assert.equal(plain.status, 415);
+  assert.equal(spawns.length, 1);
+});
+
+test('runEmailTestSend redacts secrets and reports failures', async (t) => {
+  const { root, dataDir } = makeTemp(t);
+  const configPath = path.join(root, 'config.json');
+  const config = { coreConfigPath: configPath, dataDir };
+  const missing = await runEmailTestSend(config, {}, {});
+  assert.equal(missing.ok, false);
+  assert.ok(missing.error.includes('尚未配置'));
+
+  fs.writeFileSync(
+    configPath,
+    JSON.stringify({ channel: 'email', password: 'App-SECRET-Password' }),
+    'utf8',
+  );
+
+  const failedChild = fakeChild();
+  const failing = await runEmailTestSend(config, {}, {
+    spawnImpl: () => {
+      setImmediate(() => {
+        failedChild.stderr.emit('data', '登录失败：App-SECRET-Password 被拒绝\n');
+        failedChild.emit('close', 1, null);
+      });
+      return failedChild;
+    },
+  });
+  assert.equal(failing.ok, false);
+  assert.ok(failing.error.includes('登录失败'));
+  assert.equal(failing.error.includes('App-SECRET-Password'), false);
+  assert.ok(failing.error.includes('***'));
+
+  const missingChild = fakeChild();
+  const notFound = await runEmailTestSend(config, {}, {
+    spawnImpl: () => {
+      setImmediate(() => {
+        missingChild.emit('error', Object.assign(new Error('spawn python ENOENT'), { code: 'ENOENT' }));
+      });
+      return missingChild;
+    },
+  });
+  assert.equal(notFound.ok, false);
+  assert.ok(notFound.error.includes('找不到 Python 解释器'));
+
+  const slowChild = fakeChild();
+  const timedOut = await runEmailTestSend(config, {}, { timeoutMs: 25, spawnImpl: () => slowChild });
+  assert.equal(timedOut.ok, false);
+  assert.ok(timedOut.error.includes('超时'));
+  assert.equal(slowChild.killed, true);
+});
+
+test('apply registers the email routes behind authentication', () => {
+  const routes = [];
+  const config = Config({ enabled: false });
+  const ctx = {
+    sessionController: fakeController(() => ({ error: new Error('not found') })),
+    logger: {
+      info() {},
+      warn() {},
+    },
+    effect() {},
+    on() {
+      return () => {};
+    },
+    inject(names, callback) {
+      const webCtx = {
+        effect(fn) {
+          const dispose = fn();
+          return () => {
+            if (typeof dispose === 'function') dispose();
+          };
+        },
+        webServer: {
+          register(route) {
+            routes.push(route);
+            return () => {};
+          },
+        },
+      };
+      callback(webCtx);
+    },
+  };
+  apply(ctx, config);
+  const email = routes.find((route) => route.path === EMAIL_ROUTE);
+  const testRoute = routes.find((route) => route.path === EMAIL_TEST_ROUTE);
+  assert.ok(email, 'email route registered');
+  assert.ok(testRoute, 'email test route registered');
+  assert.equal(email.kind, 'exact');
+  assert.equal(email.auth, 'required');
+  assert.equal(typeof email.handler, 'function');
+  assert.equal(testRoute.kind, 'exact');
+  assert.equal(testRoute.auth, 'required');
+  assert.equal(typeof testRoute.handler, 'function');
+  const projects = routes.find((route) => route.path === '/agent-notify/projects');
+  assert.ok(projects);
+  assert.equal('auth' in projects, false);
 });

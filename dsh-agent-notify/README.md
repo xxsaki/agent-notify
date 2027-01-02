@@ -1,8 +1,8 @@
 # dsh-agent-notify
 
-Agent Notify 的可选 DeepSeek Harness 伴随插件。它只做一件事：发现映射项目里有尚未被 `wait_instruction` 领取的普通指令时，在控制抑制、启动积压与频率预算允许的前提下，唤醒对应的空闲会话去领取。
+Agent Notify 的可选 DeepSeek Harness 伴随插件。它主要做一件事：发现映射项目里有尚未被 `wait_instruction` 领取的普通指令时，在控制抑制、启动积压与频率预算允许的前提下，唤醒对应的空闲会话去领取。v0.5.0 起，它的设置页还提供核心邮件通道的设置区（读取、保存 `config.json` 并发送测试邮件）。
 
-It is an optional DeepSeek Harness companion for Agent Notify. When an explicitly mapped session is idle and its project has an unclaimed instruction (and no claimed `stop`/`wait_user` control, startup backlog, or window budget blocks it), it asks that session to call `wait_instruction`; it never reads mail configuration, sends mail, creates sessions, or consumes instructions.
+It is an optional DeepSeek Harness companion for Agent Notify. When an explicitly mapped session is idle and its project has an unclaimed instruction (and no claimed `stop`/`wait_user` control, startup backlog, or window budget blocks it), it asks that session to call `wait_instruction`; the wake monitor never reads mail configuration, sends mail, creates sessions, or consumes instructions. Since v0.5.0 its settings page also edits the core mail settings in `config.json` and can send a test mail on user action.
 
 ## 环境与安装
 
@@ -28,9 +28,23 @@ It is an optional DeepSeek Harness companion for Agent Notify. When an explicitl
 - `projects` 的键是小写项目名，且必须已在核心登记；值是现有 DSH 会话 id。多个项目独立检查。没有可用映射或映射冲突时不会唤醒任何人，并记录可见警告。
 - 核心 MCP 连接器仍须保持可用，真正的领取由 `wait_instruction` 完成。
 
+## 邮件通知设置（v0.5.0）
+
+设置页的「邮件通知（核心 config.json）」区用于配置核心 Agent Notify 的邮件通道；唤醒监控本身仍不读取 `config.json`：
+
+- **发信邮箱**：写入 `username`，同时作为 SMTP 用户名；与原 `from` 不一致时页面会提示保存后 `username` 改为发信邮箱（否则无法登录 SMTP）。
+- **收件邮箱**：写入 `to`，支持多个地址（英文逗号、中文逗号、分号或换行分隔）；至少一个，格式错误会被拦截。
+- **SMTP 授权码**：只写入核心 `config.json` 的 `password`，页面只显示是否已设置（`passwordSet`），永不回显；已设置时留空保持不变，未设置时必填。授权码不会出现在 HTTP 响应、错误消息、子进程命令行或环境变量中。
+- **保存邮件设置**：校验现有 `config.json` 可解析且新值合法；保留文件中的未知键，只修改表单涉及的字段；文件不是合法 JSON 或校验失败时拒绝覆盖并提示；保存后下一次通知立即生效。
+- **发送测试邮件**：调用核心 `test-mail` 真实发送一封测试邮件（标题 `[question] Agent Notify 邮箱配置测试`，正文说明适用场景与优点），不写项目状态、日志、限流记录或数据目录；失败返回脱敏错误。Python 子进程设置 `PYTHONIOENCODING=utf-8`，避免 Windows 管道输出乱码。
+- **高级设置**：SMTP 服务器、端口、加密方式（默认 Gmail：`smtp.gmail.com` / 465 / `ssl`；可选 `starttls`、`none`）；核心配置文件路径（`coreConfigPath`，留空自动探测插件目录上一级的 `config.json`）与 Python 解释器（`pythonPath`，留空使用 `python`）。路径设置保存在本插件配置中，保存后自动重新读取邮件设置。
+- **核心 `data_dir` 不一致**：只提示，不修改。
+- **接口与安全**：`/agent-notify/email`（GET 读取安全视图 / POST 保存）与 `/agent-notify/email/test`（POST 测试发信）要求同源、`Content-Type: application/json`、请求体大小上限，并沿用 DSH webServer 鉴权。已在 DSH 桌面 GUI 中验证保存与测试发信（Electron POST 兼容）。
+- **适用场景与优点**：Agent Notify 专供 Muse app 派活给 DSH 使用，Muse 用专属邮箱接收通知；长期记忆、定时任务与手机端让负责人在不在电脑前时也能审核、派单，DSH 在本机执行。相比手工编辑 JSON，设置页提供单一配置源、授权码只写不回显、未知键保留、损坏文件不覆盖、测试发信不污染状态与日志，以及隔离验收过的失败脱敏。只需要单向通知的用户不需要本插件与唤醒。
+
 ## 行为与限制
 
-- 每 5 秒检查一次；只读取映射项目的 `<dataDir>/<project>/state.json` 与 `instructions.jsonl`，以及自己的运行时状态文件 `<dataDir>/.dsh-agent-notify/wake-state.json`，不读取 `config.json`、密码或邮件内容。
+- 每 5 秒检查一次；只读取映射项目的 `<dataDir>/<project>/state.json` 与 `instructions.jsonl`，以及自己的运行时状态文件 `<dataDir>/.dsh-agent-notify/wake-state.json`；唤醒检查不读取 `config.json`、密码或邮件内容（只有设置页邮件区与测试发信会按用户操作读取/写入核心 `config.json`）。
 - 以核心的 `state.json` 为准：`seen_ids`、`consumed_ids` 或 `pending` 中的指令视为已领取；过期、非法的指令行忽略。插件不会领取、确认或改写指令与状态。
 - 只有 `type` 为 `instruction` 的未领取、未过期指令才是唤醒候选；`stop` 与 `wait_user` 本身从不触发唤醒。
 - **控制抑制**：当一条 `stop` 或 `wait_user` 已被核心领取（其 id 出现在 `consumed_ids` 中）后，插件记录该控制；在它之后出现新的普通指令（`instruction`，行号更大，无论该指令是否已领取或过期）之前，不唤醒、不提示、不计预算。抑制记录保存在运行时状态文件里，跨插件重启/重载有效；控制指令在日志中找不到时保守保留抑制并限频警告。
@@ -41,13 +55,15 @@ It is an optional DeepSeek Harness companion for Agent Notify. When an explicitl
 - 运行时状态文件 `<dataDir>/.dsh-agent-notify/wake-state.json` 采用同目录临时文件 + fsync + rename 原子写入。文件缺失视为空状态；文件损坏或不可读时插件保守失败：暂停全部自动唤醒、不覆盖该文件、限频（60 秒）记录警告，修复或删除该文件后自动恢复。暂停时完全不读写该文件（恢复时的清除除外）。
 - 不创建会话，不改写通知的 `state.json`、`instructions.jsonl` 或 `projects.json`；真正的领取和确认仍由 `wait_instruction` 完成。
 - 唤醒消息只包含项目名和 `wait_instruction` 调用提示，不包含指令正文；消息来源是 `user`。普通唤醒文案为 `[Agent Notify] <project> 有新指令，请用 wait_instruction 领取执行。`；启动积压提示文案为 `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。`
-- 这个插件不发送、接收或检查邮件，不调用 `notify`。关闭或删除它只停止唤醒，不影响 Agent Notify 的 MCP 工具与待处理指令。
+- 唤醒监控不发送、接收或检查邮件，不调用 `notify`；只有用户在设置页点击「发送测试邮件」时才会调用核心 `test-mail` 真实发一封测试邮件。关闭或删除它只停止唤醒，不影响 Agent Notify 的 MCP 工具与待处理指令。
 
 ## 本机验收
 
 v0.4.0 在 Windows、时区 +09:00 使用 DSH **0.4.0-rc.2** 做了隔离实测：临时数据目录、临时登记项目 `wake_v04_test`、临时测试 MCP 连接器和单独创建的测试会话。指令 `instr-20270102-025132-263cd5` 写入后，自动唤醒在会话空闲时成功注入；测试会话通过临时 MCP 连接调用 `wait_instruction` 领取并确认该指令。没有使用真实邮件配置、没有发送邮件。验收后临时映射、测试连接、测试会话和临时数据已清理，插件保持默认关闭。
 
 v0.4.1 设置页在 Windows、时区 +09:00 使用 DSH **0.4.0-rc.2** 实测：`dataDir` 为空/相对路径被拦截；保存临时数据目录后设置即时生效（已登记项目清单随之切换）并已还原为真实数据目录；开关可关闭再启用并写入 patch；用测试项目 `ui-test-map` → 测试会话新增映射、改名与更换会话、取消删除与确认删除均成功，测试映射已清理；重复会话、重复项目名、非法项目名、空 Session ID、含控制字符的 Session ID 均被拦截；会话下拉可选取并自动填入 Session ID。手写的 `agent-notify-wake` 重复 `insert` 条目已按覆盖条目迁移（值不变），迁移后保存不再被拒；探针插件条目与临时依赖已从 profile 清理。
+
+v0.5.0 设置页在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 实测：桌面 GUI 通过 Electron 内的 DSH Web 服务以 POST 保存邮件设置、发送测试邮件成功（验证 Electron IPC POST 兼容）；用临时 `config.json`、本机假 SMTP 与哨兵授权码验证了保存后发信/收件邮箱生效、保留未知键、损坏 JSON（带 BOM）拒绝覆盖、测试邮件到达 2 个收件人、连接失败返回脱敏错误且不泄露授权码、`data_dir` 不一致只提示；测试发信未创建数据目录或日志；全程未读取真实 `config.json`、未改动真实映射，临时探针资产已清理。Node 测试 46 项、Python 测试 171 项通过。
 
 ## 测试
 
@@ -63,4 +79,4 @@ Python 测试（仓库根目录）：
 python -m unittest discover -s tests
 ```
 
-37 项 Node 测试使用临时数据目录和模拟会话控制器，不发送邮件、不干扰真实会话。覆盖配置校验（含设置页使用的严格校验与 `paused`）、未领取指令读取、消息内容与不可变性、空闲判断、冷却与重试上限、批次变化、失败脱敏日志、多项目隔离、生命周期、volatile 配置热更新与无效更新保留上一份有效配置、只读登记项目路由、登记表读取规则、控制抑制与解除、启动积压与一次性提示、窗口预算与滑动窗口清理、运行时状态文件严格校验/原子写入/损坏与写失败时失败关闭、暂停开关与恢复清除、包清单（含客户端入口与暂停开关）。Python 测试共 165 项，核心工具参数与行为未改动。
+46 项 Node 测试使用临时数据目录和模拟会话控制器，不发送邮件、不干扰真实会话。覆盖配置校验（含设置页使用的严格校验与 `paused`）、未领取指令读取、消息内容与不可变性、空闲判断、冷却与重试上限、批次变化、失败脱敏日志、多项目隔离、生命周期、volatile 配置热更新与无效更新保留上一份有效配置、只读登记项目路由、登记表读取规则、控制抑制与解除、启动积压与一次性提示、窗口预算与滑动窗口清理、运行时状态文件严格校验/原子写入/损坏与写失败时失败关闭、暂停开关与恢复清除、邮件设置读取（授权码只返回 `passwordSet`、保留未知键、缺失时回退 Gmail 默认）、保存校验与保留未知键、损坏 JSON 拒绝覆盖、`data_dir` 不一致提示、`/agent-notify/email` 与 `/agent-notify/email/test` 的同源/`Content-Type`/请求体大小上限/鉴权、`test-mail` 调用不把授权码放入命令行或环境变量且设置 `PYTHONIOENCODING=utf-8`、包清单（含客户端入口与暂停开关）与客户端邮件区渲染。Python 测试共 171 项（含 `test-mail` 子命令覆盖），核心工具参数与行为未改动。

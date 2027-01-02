@@ -4,12 +4,12 @@
 
 Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：当 AI agent 完成任务、卡住、失败或需要人确认时，可以通过邮件把结果主动通知到外部收件人；项目负责人也可以通过本地指令通道给 agent 下达下一步指令，不必等人传话。
 
-当前版本为 **0.4.1**。它提供两个 MCP 工具：
+当前版本为 **0.5.0**。它提供两个 MCP 工具：
 
 - `notify`：发送邮件通知；可选绑定已登记项目，写入项目存档并返回通知编号。
 - `wait_instruction`：等待已登记项目的下一条负责人指令，并用 `ack_id` 确认已执行的指令。
 
-0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件 `dsh-agent-notify`，用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
+0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件 `dsh-agent-notify`，用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
 
 ## 适用场景
 
@@ -18,6 +18,8 @@ Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：�
 - agent 有需要拍板的问题时，通过邮件提醒收件人。
 - 多个人或多个项目共用一台电脑上的 Agent Notify，用项目标识区分存档、限流、等待者和指令。
 - 多轮协作时，负责人用 `instruct` 写一条指令，agent 用 `wait_instruction` 领取；agent 发送通知后用 `notify` 回报，再等待下一条指导。
+- 专供 Muse app 派活给 DSH：Muse 用专属邮箱接收 DSH 完成、阻塞或待确认的通知；借助长期记忆、定时任务与手机端，负责人不在电脑前也能审核、派单，DSH 在本机执行。优点是协作闭环不必等人守在电脑前，通知进入负责人熟悉的邮箱。
+- 只需要单向邮件通知、不需要 DSH 执行与回传协作时，只使用 `notify` / `wait_instruction` 即可，不需要伴随插件与唤醒。
 
 ## 运行要求
 
@@ -167,6 +169,9 @@ python agent_notify.py --help
 # 交互式生成或覆盖本地配置（密码隐藏输入；写入后只做 SMTP 登录测试，不发信）
 python agent_notify.py setup
 
+# 发送一封真实的测试邮件（不写状态、日志与限流记录）
+python agent_notify.py test-mail
+
 # 登记项目，可选绑定项目目录（会向该目录的 AGENTS.md 追加协议片段）
 python agent_notify.py register my-project --path C:\work\my-project
 
@@ -305,7 +310,7 @@ python agent_notify.py unregister my-project
 
 ## 可选伴随插件：DeepSeek Harness 会话唤醒
 
-`dsh-agent-notify` 是 v0.4.0 新增、v0.4.1 完善的 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取；同时用暂停开关、控制抑制、启动积压与窗口预算避免打扰。
+`dsh-agent-notify` 是 v0.4.0 新增、v0.4.1 与 v0.5.0 完善的 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取；同时用暂停开关、控制抑制、启动积压与窗口预算避免打扰。v0.5.0 起，同一个设置页还可读取、保存核心 `config.json` 的邮件设置并发起测试发信。
 
 它是 DSH 的伴随插件，不是新的 MCP server，也不替代上一节的核心 MCP server。只使用其他 MCP 客户端，或者不需要自动唤醒时，可以完全不安装它。插件默认关闭。
 
@@ -321,7 +326,7 @@ python agent_notify.py unregister my-project
 2. 打开 DeepSeek Harness 的“插件”页面，点击“添加插件”，选择本地目录 `agent-notify\dsh-agent-notify` 并完成安装。不同 DSH 版本的界面入口可能略有差异，也可以使用该版本 DSH 提供的本地插件安装方式。
 3. 已安装列表里应出现“Agent Notify 会话唤醒”（包名 `dsh-agent-notify`）。它默认不启用。
 
-### 2. 在插件设置页配置（v0.4.1）
+### 2. 在插件设置页配置（v0.4.1 / v0.5.0）
 
 在“插件”页面打开“Agent Notify 会话唤醒”，在它的设置页点“配置”，即可完成全部配置，不需要手改 `cordis.patch.yml`：
 
@@ -334,9 +339,22 @@ python agent_notify.py unregister my-project
 - `projects` 的键是小写项目名，且必须已在核心登记；值是现有 DSH 会话 id。多个项目独立检查。没有可用映射或映射冲突时不会唤醒任何人，并记录可见警告。
 - 核心 MCP 连接器仍须保持可用，真正的领取由 `wait_instruction` 完成。
 
+#### 邮件通知设置（v0.5.0）
+
+设置页新增「邮件通知（核心 config.json）」区，用于配置核心 Agent Notify 的邮件通道；唤醒监控本身仍不读取 `config.json`：
+
+- **发信邮箱**：对应 `config.json` 的 `username`，同时作为 SMTP 用户名；页面会提示它与原 `from` 不一致时保存会把 `username` 改为发信邮箱（否则无法登录 SMTP）。
+- **收件邮箱**：对应 `to`，支持多个地址（英文逗号、中文逗号、分号或换行分隔）；至少一个，格式错误会被拦截。
+- **SMTP 授权码**：对应 `password`，只写入核心 `config.json`，页面只显示是否已设置（`passwordSet`），永不回显；已设置时留空保持不变，未设置时必填。授权码不会出现在 HTTP 响应、错误消息、子进程命令行或环境变量中。
+- **保存邮件设置**：保存前校验现有 `config.json` 可解析且新值合法；保留文件中的未知键，只修改表单涉及的字段；现有文件不是合法 JSON 或校验失败时拒绝覆盖并提示。保存后下一次通知立即生效（核心每次发信都读取 `config.json`）。核心 `data_dir` 与本插件数据目录不一致时只提示，不修改。
+- **发送测试邮件**：调用核心 `test-mail` 真实发送一封测试邮件（标题 `[question] Agent Notify 邮箱配置测试`，正文说明适用场景与优点），不写项目状态、日志、限流记录或数据目录；失败时返回脱敏错误。
+- **高级设置**：SMTP 服务器、端口与加密方式（默认 Gmail：`smtp.gmail.com` / 465 / `ssl`；可选 `starttls`、`none`）；核心配置文件路径（`coreConfigPath`，留空时自动探测为插件目录上一级的 `config.json`）与 Python 解释器（`pythonPath`，留空使用 `python`）。路径设置保存在本插件配置中，保存后自动重新读取邮件设置。
+- **接口与安全**：`/agent-notify/email`（GET 读取安全视图 / POST 保存）与 `/agent-notify/email/test`（POST 测试发信）要求同源、`Content-Type: application/json` 与请求体大小上限，并沿用 DSH webServer 的鉴权。已在 DSH 桌面 GUI 中验证保存与测试发信（Electron 内的 POST 兼容）。
+- **适用场景与优点**：Agent Notify 专供 Muse app 派活给 DSH 使用，Muse 通过专属邮箱接收通知；长期记忆、定时任务与手机端让负责人在不在电脑前时也能审核、派单，DSH 在本机执行。相比手工编辑 JSON，设置页提供单一配置源、授权码只写不回显、未知键保留、损坏文件不覆盖、测试发信不污染状态与日志，以及隔离验收过的失败脱敏。只需要单向通知的用户不需要伴随插件与唤醒。
+
 ### 3. 行为与边界
 
-- 每 5 秒检查一次；只读取映射项目的 `<dataDir>/<project>/state.json` 与 `instructions.jsonl`，以及自己的运行时状态文件 `<dataDir>/.dsh-agent-notify/wake-state.json`，不读取 `config.json`、密码或邮件内容。
+- 每 5 秒检查一次；只读取映射项目的 `<dataDir>/<project>/state.json` 与 `instructions.jsonl`，以及自己的运行时状态文件 `<dataDir>/.dsh-agent-notify/wake-state.json`；唤醒检查不读取 `config.json`、密码或邮件内容（只有设置页的邮件区与测试发信会按用户操作读取/写入核心 `config.json`）。
 - 以核心状态为准：`seen_ids`、`consumed_ids` 或 `pending` 中已有的指令视为已领取；过期、非法的指令行忽略。真正的领取与确认仍由核心 `wait_instruction` 完成，插件不改写状态、指令文件或登记表。
 - 只有 `type` 为 `instruction` 的未领取、未过期指令才是唤醒候选；`stop` 与 `wait_user` 本身从不触发唤醒。
 - **控制抑制**：一条 `stop` 或 `wait_user` 被核心领取（其 id 出现在 `consumed_ids` 中）后，插件记录该控制；在它之后出现新的普通指令（`instruction`，行号更大，无论该指令是否已领取或过期）之前，不唤醒、不提示、不计预算。抑制记录持久化在运行时状态文件里，跨插件重启/重载有效。
@@ -345,7 +363,7 @@ python agent_notify.py unregister my-project
 - 只唤醒状态为 `idle` 的映射会话；忙碌或暂停的会话跳过本次检查，不计尝试次数。
 - 运行时状态文件 `<dataDir>/.dsh-agent-notify/wake-state.json` 采用同目录临时文件 + fsync + rename 原子写入。文件缺失视为空状态；文件损坏或不可读时插件保守失败：暂停全部自动唤醒、不覆盖该文件、限频（60 秒）记录警告，修复或删除该文件后自动恢复。暂停时完全不读写该文件（恢复时的清除除外）。
 - 唤醒消息只包含项目名和 `wait_instruction` 调用提示，不包含指令正文；`source.kind` 为 `user`。普通唤醒文案为 `[Agent Notify] <project> 有新指令，请用 wait_instruction 领取执行。`；启动积压提示文案为 `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。`
-- 插件不会发邮件或调用 `notify`，不会读取邮件配置，不会创建会话，也不会自动确认指令。禁用或卸载它只停止唤醒，不影响核心 MCP 工具与待处理指令。
+- 唤醒监控不会发邮件或调用 `notify`，也不会创建会话或自动确认指令；只有用户在设置页点击「发送测试邮件」时才会调用核心 `test-mail` 真实发一封测试邮件。禁用或卸载它只停止唤醒，不影响核心 MCP 工具与待处理指令。
 - 它不是通用的后台调度器，只在运行中的 DSH 内工作，也不适用于其他 MCP 客户端。
 
 ### 4. 本机实测与卸载
@@ -353,6 +371,8 @@ python agent_notify.py unregister my-project
 v0.4.0 在 Windows、时区 +09:00 使用 DSH **0.4.0-rc.2** 做了隔离实测：临时数据目录、临时登记项目 `wake_v04_test`、临时测试 MCP 连接器和单独创建的测试会话。指令 `instr-20270102-025132-263cd5` 写入后，自动唤醒在会话空闲时成功注入；测试会话通过临时 MCP 连接调用 `wait_instruction` 领取并确认该指令。实测没有使用真实邮件配置、没有发送邮件。验收后临时映射、测试连接、测试会话和临时数据已清理，插件保持默认关闭。
 
 v0.4.1 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：设置页可完成数据目录、启用/暂停开关与项目↔会话映射的增改删，冲突与非法输入被拦截，保存即热生效；暂停时完全不轮询、不唤醒、不写状态文件，恢复后清除控制抑制、启动积压与窗口预算；已领取的 `stop`/`wait_user` 抑制后续唤醒，新 `instruction` 解除；启动积压只提示一次；每项目 10 分钟滑动窗口最多 3 次唤醒尝试；`wake-state.json` 损坏时不唤醒、不覆盖，修复后自动恢复。以上均在临时探针数据目录与测试会话中验证，未动真实映射、未读 `config.json`、未发邮件，探针资产已清理。Node 测试 37 项、Python 测试 165 项通过。
+
+v0.5.0 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：桌面 GUI 通过 Electron 内的 DSH Web 服务以 POST 保存邮件设置、发送测试邮件成功（验证 Electron IPC POST 兼容）；用临时 `config.json`、本机假 SMTP 与哨兵授权码验证了保存后发信/收件邮箱生效、保留未知键、损坏 JSON（带 BOM）拒绝覆盖、测试邮件到达 2 个收件人、连接失败返回脱敏错误且不泄露授权码、`data_dir` 不一致只提示；测试发信未创建数据目录或日志；全程未读取真实 `config.json`、未改动真实映射，临时探针资产已清理。Node 测试 46 项、Python 测试 171 项通过。
 
 要停用插件，在 DSH 插件页关闭它的开关或打开暂停开关即可；要移除，选卸载/删除插件并确认 profile 中不再有 `agent-notify-wake` 配置。删除插件不会删除核心项目数据。
 
@@ -493,6 +513,7 @@ v0.4.1 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：
 - `register --path` 会向该目录的 `AGENTS.md` 追加协作协议，可能影响该项目的 agent 行为；请确认该目录和既有规则允许。
 - `wake_command` 可执行任意已授权本机命令，只配置你信任的命令，且不要让它回显密钥或访问不必要的数据。MCP 工具不会触发它。
 - 可选的 `dsh-agent-notify` 只会读取映射数据目录下项目的 `state.json` 和 `instructions.jsonl`；只把项目映射到信任的会话。指令正文虽然不会进入唤醒消息，但目标任务从本地指令文件读取，仍需限制数据目录权限。
+- 设置页的邮件通知区会把 SMTP 授权码只写入核心 `config.json` 的 `password` 字段，页面只显示是否已设置，永不回显；HTTP 接口要求同源、JSON `Content-Type`、请求体大小上限，并沿用 DSH webServer 鉴权；插件唤醒监控不读取邮件配置。
 - 不要把 `config.json` 内容粘贴到 issue、聊天记录或测试输出中。
 - `smtp_security` 为 `none` 时不加密传输凭据，仅用于可信测试环境。
 - 通知内容会经过你配置的邮箱服务商；对敏感项目请先确认接收方和邮件服务策略可接受。
@@ -507,7 +528,7 @@ python -m unittest discover -s tests -v
 node --test dsh-agent-notify/tests/dsh_agent_notify.test.mjs
 ```
 
-本机已实测的命令与版本：`python` 3.12.4、`py` 3.14.0 和 DSH 自带 Node v24.22.3；安装后请以自己环境的版本为准。Python 核心测试共 **165** 项，可选插件另有 **19** 项 Node 测试；使用模拟 SMTP、模拟会话控制器和临时数据目录，不会真实发送邮件或打扰真实会话。
+本机已实测的命令与版本：`python` 3.12.4、`py` 3.14.0 和 DSH 自带 Node v24.22.3；安装后请以自己环境的版本为准。Python 核心测试共 **171** 项，可选插件另有 **46** 项 Node 测试；使用模拟 SMTP、模拟会话控制器和临时数据目录，不会真实发送邮件或打扰真实会话。
 
 如果系统 PATH 中没有 `node`，可以使用 DSH 安装目录中的 Node，例如：
 
@@ -521,14 +542,21 @@ Python 核心测试覆盖：
 - 0.2.0 的数据目录解析、项目参数、限流与存档、指令读取与确认、等待取消/EOF 和跨进程文件锁；
 - 0.3.0 的项目登记/取消登记/只读列表与状态、自动补登记仅一次、协议片段追加与幂等、`instruct` 唤醒命令隔离与容错、`doctor` 只读与联网登录探测、CLI 退出码与输出、MCP 工具 schema 快照锁定，以及多项目并发等待/通知、并发写入与并发登记。
 - 0.3.1 的 `setup` 交互式向导：默认与自定义字段、隐藏密码输入、已有配置确认与取消、整份覆盖且不备份旧密码、非法输入重试、非交互终端拒绝写入、写入失败保留旧配置、SMTP 登录成功/认证失败/连接失败、错误脱敏和权限收紧失败容错（全部使用模拟 SMTP）。
+- 0.4.1 / 0.5.0 的版本号、`doctor` 标记与 `test-mail` 子命令：真实发送一封测试邮件但不写状态、日志或限流记录，失败脱敏。
 
-`dsh-agent-notify` 的 19 项 Node 测试覆盖：
+`dsh-agent-notify` 的 46 项 Node 测试覆盖：
 
-- 配置默认关闭、`dataDir`/项目名/会话 ID 校验、冲突映射禁用与无映射警告；
+- 配置默认关闭与 `paused` 默认值、`dataDir`/项目名/会话 ID 校验、冲突映射禁用与无映射警告、严格校验（设置页使用）；
 - 未领取指令收集、过期/已领取/非法行过滤、半行与 CRLF、损坏状态和文件读取错误；
-- 唤醒消息只含项目名、调用提示与 `wait_instruction` 参数，不泄漏指令正文；
+- 唤醒消息只含项目名与调用提示、不泄漏指令正文，启动积压提示文案；
 - 空闲会话唤醒、冷却、两次尝试上限与重试间隔、非空闲不计次数、刷新批次重置、确认后清空、解析失败与异常日志脱敏；
-- 多项目隔离、数据错误只记一次、停止后的定时器清理、`apply` 生命周期，以及包清单导出和无第三方依赖。
+- 多项目隔离、数据错误只记一次、停止后的定时器清理、`apply` 生命周期、volatile 配置热更新与无效更新保留上一份有效配置；
+- 只读登记项目路由与登记表读取规则；
+- 控制抑制与解除、启动积压与一次性提示、窗口预算与滑动窗口清理；
+- 运行时状态文件严格校验、原子写入、损坏与写失败时失败关闭、暂停开关与恢复清除；
+- 邮件设置读取（授权码只返回 `passwordSet`、不回显、保留未知键、缺失时回退 Gmail 默认）、保存校验与保留未知键、损坏 JSON 拒绝覆盖、`data_dir` 不一致提示；
+- `/agent-notify/email` 与 `/agent-notify/email/test` 的同源、`Content-Type`、请求体大小上限与鉴权；`test-mail` 调用不把授权码放入命令行或环境变量、`PYTHONIOENCODING=utf-8`；
+- 包清单（`./client` 导出、`dsh.client` 声明、暂停开关、无第三方依赖）与客户端邮件区渲染。
 
 ## 实测记录（2027-01-02）
 

@@ -2,6 +2,22 @@
 
 本项目采用语义化版本号。以下记录从 0.1.0 开始。
 
+## [0.5.0] - 2027-01-02
+
+### 新增
+
+- 伴随插件设置页新增「邮件通知（核心 config.json）」区：可读取并保存核心 `config.json` 的 `username`（发信邮箱）、`to`（收件邮箱，支持一个或多个）、`password`（SMTP 授权码只写不回显，页面只返回 `passwordSet` 标记）、`smtp_host`/`smtp_port`/`smtp_security`（高级区，默认 Gmail 的 `smtp.gmail.com`/465/`ssl`）；插件配置新增 `coreConfigPath` 与 `pythonPath`（高级区），用于指定核心配置文件与 Python 解释器，留空时按默认位置兜底。保存邮件设置时保留 `config.json` 中的未知键，只修改表单涉及的字段；现有 `config.json` 不是合法 JSON 或配置校验失败时拒绝覆盖并提示；保存后热生效（核心每次发信都读取 `config.json`）。核心 `config.json` 的 `data_dir` 与插件数据目录不一致时只提示，不改动。
+- 新增核心 CLI `test-mail` 子命令与设置页「发送测试邮件」按钮：真实发送一封测试邮件（标题 `[question] Agent Notify 邮箱配置测试`，正文说明适用场景与优点），不写项目状态、日志、限流记录或数据目录；Python 子进程以 `PYTHONIOENCODING=utf-8` 运行，避免 Windows 管道输出乱码。
+- 伴随插件新增 `/agent-notify/email`（GET 读取安全视图 / POST 保存）与 `/agent-notify/email/test`（POST 测试发信）HTTP 接口：校验请求为同源、`Content-Type: application/json` 与请求体大小上限，并沿用 DSH webServer 的鉴权；授权码只写入核心 `config.json`，不出现在 HTTP 响应、错误消息或页面中，也不放入子进程命令行或环境变量。
+- 文档补充适用场景与优点：Agent Notify 专供 Muse app 派活给 DSH 使用，Muse 通过专属邮箱接收通知；长期记忆、定时任务与手机端让负责人在不在电脑前时也能审核、派单，DSH 在本机执行。只需要单向通知、不需要 DSH 执行与回传协作的用户不需要伴随插件与唤醒。
+- Node 测试从 37 项增至 46 项：覆盖邮件设置读取（不回显授权码、保留未知键、拒绝损坏 JSON）、保存校验、HTTP 同源/Content-Type/大小上限校验、`test-mail` 调用不把授权码放入命令行或环境变量、`PYTHONIOENCODING` 设置与客户端邮件区渲染；Python 测试从 165 项增至 171 项：覆盖 `test-mail` 子命令、版本号与帮助文本。
+- 在 Windows、时区 +09:00、DSH 0.4.0-rc.2 上完成隔离实测：桌面 GUI 通过 Electron 内的 DSH Web 服务以 POST 保存邮件设置、发送测试邮件成功（验证 Electron IPC POST 兼容）；临时 `config.json` + 本机假 SMTP + 哨兵授权码验证了保存、保留未知键、损坏 JSON 拒绝覆盖、测试发信到达 2 个收件人、连接失败错误脱敏与 `data_dir` 不一致提示；未读取真实 `config.json`、未改动真实映射，临时资产已清理。
+
+### 变更
+
+- 版本号更新为 `0.5.0`；Python 核心的 `notify` / `wait_instruction` 参数与行为不变；插件的唤醒监控仍不读取 `config.json`、密码或邮件内容。
+- `README.md`、`README.en.md` 与插件 `README.md` 同步当前版本、邮件设置说明、适用场景与优点、验收段落与测试数（46 Node / 171 Python）。
+
 ## [0.4.1] - 2027-01-02
 
 ### 新增

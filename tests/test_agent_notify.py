@@ -1,4 +1,4 @@
-"""Agent Notify v0.4.1 的单元测试、CLI 与协议集成测试。
+"""Agent Notify v0.5.0 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -102,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.4.1")
+        self.assertEqual(an.__version__, "0.5.0")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -983,7 +983,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.4.1"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.5.0"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1244,7 +1244,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.4.1")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.5.0")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -2150,6 +2150,7 @@ class V03CliTests(TemporaryProjectMixin):
             "instruct",
             "notify",
             "wait",
+            "test-mail",
         ):
             self.assertIn(name, completed.stdout)
         for bad_args in (
@@ -3391,7 +3392,7 @@ class V03DoctorCoverageTests(TemporaryProjectMixin):
             )
         self.assertEqual(code, 1, report)
         self.assertIn("[失败] Python 版本", report)
-        for marker in ("240", "600", "660000", "notify", "wait_instruction", "0.4.1"):
+        for marker in ("240", "600", "660000", "notify", "wait_instruction", "0.5.0"):
             self.assertIn(marker, report)
 
     def test_doctor_no_network_and_failed_config_skip_smtp_without_probe(self) -> None:
@@ -3944,6 +3945,101 @@ class V031SetupTests(TemporaryProjectMixin):
         self.assertEqual(code, 0, stdout + stderr)
         self.assertTrue(self.config_path.is_file())
         self.assertIn("SMTP 登录测试：通过", stdout)
+
+
+class TestMailTests(TemporaryProjectMixin, FakeSMTPMixin):
+    """test-mail：真实发送一封测试邮件，但不写任何状态、日志或限流记录。"""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_config(base_config())
+
+    def test_execute_test_mail_sends_once_without_writing_state_logs_or_limits(self) -> None:
+        smtp = self.make_smtp_mock()
+        before = sorted(p.name for p in self.tmp.iterdir())
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            text = an.execute_test_mail(config_path=self.config_path, sent_at=FIXED_TIME)
+        self.assertIn("测试邮件已发送", text)
+        self.assertIn(SECRET_TO[0], text)
+        self.assertIn(SECRET_TO[1], text)
+        self.assertIn("[question] Agent Notify 邮箱配置测试", text)
+        self.assertNotIn(SECRET_PASSWORD, text)
+        self.assertNotIn(SECRET_USERNAME, text)
+        smtp.send_message.assert_called_once()
+        message = self.extract_message(smtp)
+        self.assertEqual(message["Subject"], "[question] Agent Notify 邮箱配置测试")
+        self.assertEqual(message["From"], SECRET_FROM)
+        body = message.get_body(preferencelist=("plain",)).get_content()
+        self.assertIn("这是一封来自 Agent Notify 的测试邮件", body)
+        self.assertFalse(self.data_dir.exists())
+        self.assertEqual(sorted(p.name for p in self.tmp.iterdir()), before)
+        self.assertFalse((self.tmp / "notify-failures.log").exists())
+
+    def test_execute_test_mail_failure_redacts_secrets_and_writes_no_failure_log(self) -> None:
+        smtp = self.make_smtp_mock()
+        smtp.login.side_effect = smtplib.SMTPAuthenticationError(
+            535, f"bad credentials {SECRET_PASSWORD} {SECRET_USERNAME}".encode()
+        )
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            with self.assertRaises(an.ToolError) as caught:
+                an.execute_test_mail(config_path=self.config_path, sent_at=FIXED_TIME)
+        text = str(caught.exception)
+        self.assertIn("测试发信失败", text)
+        self.assertNotIn(SECRET_PASSWORD, text)
+        self.assertNotIn(SECRET_USERNAME, text)
+        self.assertNotIn("Traceback", text)
+        self.assertFalse((self.tmp / "notify-failures.log").exists())
+        self.assertFalse(self.data_dir.exists())
+
+    def test_execute_test_mail_config_error_does_not_send(self) -> None:
+        bad = base_config()
+        bad["password"] = ""
+        self.write_config(bad)
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            with self.assertRaises(an.ToolError) as caught:
+                an.execute_test_mail(config_path=self.config_path, sent_at=FIXED_TIME)
+        self.assertIn("配置错误", str(caught.exception))
+        smtp.send_message.assert_not_called()
+
+    def test_cli_test_mail_uses_config_env_and_prints_result_without_password(self) -> None:
+        os.environ[an.CONFIG_ENV] = str(self.config_path)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        smtp = self.make_smtp_mock()
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = an.main(["test-mail"])
+        self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
+        self.assertIn("测试邮件已发送", stdout.getvalue())
+        self.assertNotIn(SECRET_PASSWORD, stdout.getvalue() + stderr.getvalue())
+        self.assertEqual(smtp.send_message.call_count, 1)
+
+    def test_cli_test_mail_missing_config_exits_1_with_config_error(self) -> None:
+        os.environ[an.CONFIG_ENV] = str(self.tmp / "missing-config.json")
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = an.main(["test-mail"])
+        self.assertEqual(code, 1)
+        self.assertIn("配置错误", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertNotIn("内部错误", stderr.getvalue())
+        self.assertNotIn(SECRET_PASSWORD, stdout.getvalue() + stderr.getvalue())
+
+    def test_cli_test_mail_send_failure_exits_1_without_traceback_or_secret(self) -> None:
+        os.environ[an.CONFIG_ENV] = str(self.config_path)
+        stdout, stderr = io.StringIO(), io.StringIO()
+        smtp = self.make_smtp_mock()
+        smtp.send_message.side_effect = TimeoutError(
+            f"timed out using {SECRET_PASSWORD} {SECRET_USERNAME} {SECRET_HOST}"
+        )
+        with mock.patch.object(an.smtplib, "SMTP_SSL", return_value=smtp):
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = an.main(["test-mail"])
+        self.assertEqual(code, 1)
+        self.assertIn("测试发信失败", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+        self.assertNotIn(SECRET_PASSWORD, stdout.getvalue() + stderr.getvalue())
+        self.assertNotIn(SECRET_USERNAME, stdout.getvalue() + stderr.getvalue())
 
 
 if __name__ == "__main__":

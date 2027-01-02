@@ -3,15 +3,20 @@
 /**
  * Optional DeepSeek Harness companion for Agent Notify.
  *
- * The plugin only watches Agent Notify's local project files. When a mapped
+ * The plugin watches Agent Notify's local project files. When a mapped
  * session is idle and the project has unclaimed, unexpired instructions, it
- * asks that session to call the existing wait_instruction MCP tool. It never
- * reads mail configuration, sends mail, or writes session/instruction data.
+ * asks that session to call the existing wait_instruction MCP tool. The
+ * settings page also edits the core's mail settings (config.json) and can ask
+ * the core to send a test mail; the SMTP password is write-only and never
+ * returned to the page or logged. It never writes session/instruction data.
  */
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { spawn as spawnChild } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 
 export const name = 'dsh-agent-notify';
@@ -27,6 +32,8 @@ export const Config = z.object({
   paused: z.boolean().default(false).volatile(),
   dataDir: z.string().default('').volatile(),
   projects: z.dict(z.object({ sessionId: z.string().required() })).default({}).volatile(),
+  coreConfigPath: z.string().default('').volatile(),
+  pythonPath: z.string().default('').volatile(),
 });
 
 export const POLL_INTERVAL_MS = 5_000;
@@ -44,6 +51,20 @@ const PROJECT_PATTERN = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/;
 const INSTRUCTION_TYPES = new Set(['instruction', 'wait_user', 'stop']);
 const MAX_INSTRUCTION_CHARS = 4000;
 const ISO_WITH_ZONE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
+
+export const EMAIL_ROUTE = '/agent-notify/email';
+export const EMAIL_TEST_ROUTE = '/agent-notify/email/test';
+export const EMAIL_BODY_LIMIT = 16 * 1024;
+export const EMAIL_TEST_TIMEOUT_MS = 30_000;
+const EMAIL_OUTPUT_LIMIT = 8 * 1024;
+const EMAIL_RESULT_LIMIT = 2000;
+const SMTP_DEFAULTS = Object.freeze({ host: 'smtp.gmail.com', port: 465, security: 'ssl' });
+const EMAIL_SECURITY_VALUES = new Set(['ssl', 'starttls', 'none']);
+const BASIC_EMAIL_RE = /^[^@\s]+@[^@\s]+$/;
+const EMAIL_JSON_HEADERS = {
+  'content-type': 'application/json; charset=utf-8',
+  'cache-control': 'no-store',
+};
 
 /**
  * @typedef {object} ProjectMapping
@@ -318,6 +339,8 @@ function readLiveConfig(config) {
     paused: configField(config, 'paused'),
     dataDir: configField(config, 'dataDir'),
     projects: configField(config, 'projects'),
+    coreConfigPath: configField(config, 'coreConfigPath'),
+    pythonPath: configField(config, 'pythonPath'),
   };
 }
 
@@ -416,6 +439,581 @@ function createProjectsResource(config) {
         JSON.stringify({ ok: false, error: '无法读取项目登记表 projects.json。' }),
         { status: 500, headers },
       );
+    }
+  };
+}
+
+const EMAIL_ADDRESS_SEPARATORS = /[,，;\n]/;
+
+function hasControlChars(value) {
+  return /[\0-\x1f\x7f]/.test(value);
+}
+
+/**
+ * Resolve the core Agent Notify config/script paths. The plugin directory is
+ * `<core>/dsh-agent-notify/`, so by default the core config lives next to the
+ * core script (`<core>/config.json`). `coreConfigPath` overrides the config
+ * file; the script is looked for next to the plugin's parent directory first,
+ * then next to the config file. A relative `AGENT_NOTIFY_CONFIG` is resolved
+ * against the core directory, matching the core's own CLI behavior.
+ *
+ * @param {any} config
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {{ ok: true, configPath: string, scriptPath: string } | { ok: false, error: string }}
+ */
+export function resolveCorePaths(config, env = process.env) {
+  const pluginDir = path.dirname(fileURLToPath(import.meta.url));
+  const defaultCoreDir = path.dirname(pluginDir);
+  const overrideRaw = configField(config, 'coreConfigPath');
+  const override = typeof overrideRaw === 'string' ? overrideRaw.trim() : '';
+  const envRaw = env && typeof env.AGENT_NOTIFY_CONFIG === 'string' ? env.AGENT_NOTIFY_CONFIG.trim() : '';
+
+  let configPath;
+  let scriptPath = path.join(defaultCoreDir, 'agent_notify.py');
+  if (override) {
+    if (override.includes('\0')) {
+      return { ok: false, error: '核心配置文件路径不合法。' };
+    }
+    configPath = path.resolve(override);
+    if (!fs.existsSync(scriptPath)) {
+      const candidate = path.join(path.dirname(configPath), 'agent_notify.py');
+      if (fs.existsSync(candidate)) scriptPath = candidate;
+    }
+  } else if (envRaw) {
+    if (envRaw.includes('\0')) {
+      return { ok: false, error: '核心配置文件路径不合法。' };
+    }
+    configPath = path.resolve(defaultCoreDir, envRaw);
+  } else {
+    configPath = path.join(defaultCoreDir, 'config.json');
+  }
+  return { ok: true, configPath, scriptPath };
+}
+
+/**
+ * Read the mail settings that are safe to show in the settings page. The
+ * password is never returned: only whether a password is already stored.
+ * Unknown keys in config.json are ignored here and preserved on save.
+ *
+ * @param {any} config
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function readEmailSettings(config, env = process.env) {
+  const paths = resolveCorePaths(config, env);
+  if (!paths.ok) return { ok: false, error: paths.error };
+  const base = {
+    ok: true,
+    path: paths.configPath,
+    exists: false,
+    configured: false,
+    from: '',
+    to: [],
+    smtpHost: SMTP_DEFAULTS.host,
+    smtpPort: SMTP_DEFAULTS.port,
+    smtpSecurity: SMTP_DEFAULTS.security,
+    passwordSet: false,
+    dataDir: '',
+    dataDirMatchesPlugin: true,
+    usernameMatchesFrom: true,
+    warning: null,
+    error: null,
+  };
+  let text;
+  try {
+    text = fs.readFileSync(paths.configPath, 'utf8');
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code === 'ENOENT') return base;
+    return { ok: false, path: paths.configPath, error: '无法读取核心配置文件 config.json。' };
+  }
+  let raw;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    return { ok: false, path: paths.configPath, error: '核心配置文件 config.json 不是合法 JSON。' };
+  }
+  if (!isRecord(raw)) {
+    return { ok: false, path: paths.configPath, error: '核心配置文件 config.json 顶层必须是对象。' };
+  }
+  const channel = typeof raw.channel === 'string' ? raw.channel : 'email';
+  if (channel !== 'email') {
+    return { ok: false, path: paths.configPath, error: '核心配置的 channel 不是 email，本页只支持 email 通道。' };
+  }
+  const from = typeof raw.from === 'string' ? raw.from : '';
+  const username = typeof raw.username === 'string' ? raw.username : '';
+  const to = Array.isArray(raw.to) ? raw.to.filter((item) => typeof item === 'string') : [];
+  const passwordSet = typeof raw.password === 'string' && raw.password.length > 0;
+
+  const pluginDataDirRaw = configField(config, 'dataDir');
+  const pluginDataDir =
+    typeof pluginDataDirRaw === 'string' && pluginDataDirRaw.trim() && path.isAbsolute(pluginDataDirRaw.trim())
+      ? path.resolve(pluginDataDirRaw.trim())
+      : '';
+  const dataDirRaw = typeof raw.data_dir === 'string' ? raw.data_dir.trim() : '';
+  const envDataDir =
+    env && typeof env.AGENT_NOTIFY_DATA_DIR === 'string' ? env.AGENT_NOTIFY_DATA_DIR.trim() : '';
+  let coreDataDir;
+  if (envDataDir) coreDataDir = path.resolve(envDataDir);
+  else if (dataDirRaw) coreDataDir = path.resolve(path.dirname(paths.configPath), dataDirRaw);
+  else coreDataDir = path.join(os.homedir(), 'agent-notify-data');
+  const normalize = (value) => (process.platform === 'win32' ? value.toLowerCase() : value);
+
+  return {
+    ok: true,
+    path: paths.configPath,
+    exists: true,
+    configured: Boolean(from && username && passwordSet && to.length > 0),
+    from: from || username,
+    to,
+    smtpHost: typeof raw.smtp_host === 'string' && raw.smtp_host.trim() ? raw.smtp_host : SMTP_DEFAULTS.host,
+    smtpPort: Number.isInteger(raw.smtp_port) ? raw.smtp_port : SMTP_DEFAULTS.port,
+    smtpSecurity: EMAIL_SECURITY_VALUES.has(raw.smtp_security) ? raw.smtp_security : SMTP_DEFAULTS.security,
+    passwordSet,
+    dataDir: dataDirRaw,
+    dataDirMatchesPlugin: !pluginDataDir || normalize(path.resolve(coreDataDir)) === normalize(pluginDataDir),
+    usernameMatchesFrom: !username || !from || username === from,
+    warning: null,
+    error: null,
+  };
+}
+
+/**
+ * Merge and save the mail settings into the core's config.json.
+ *
+ * - The password is write-only: an omitted/empty password keeps the stored one.
+ * - Unknown keys from the existing file are preserved; a corrupt or non-email
+ *   existing config is never overwritten.
+ * - A new config gets `channel: 'email'`, the plugin's dataDir (when valid) and
+ *   an empty `wake_command`; an existing data_dir is left untouched.
+ * - The file is written atomically (temp file in the same directory + rename).
+ *
+ * @param {any} config
+ * @param {any} input
+ * @param {Record<string, string | undefined>} [env]
+ */
+export function saveEmailSettings(config, input, env = process.env) {
+  const paths = resolveCorePaths(config, env);
+  if (!paths.ok) return { ok: false, error: paths.error };
+  if (!isRecord(input)) return { ok: false, error: '请求内容必须是对象。' };
+  const errors = [];
+
+  const from = typeof input.from === 'string' ? input.from.trim() : '';
+  if (!from) errors.push('请填写发信邮箱');
+  else if (hasControlChars(from) || !BASIC_EMAIL_RE.test(from)) errors.push('发信邮箱格式不正确');
+
+  let toItems;
+  if (Array.isArray(input.to)) toItems = input.to;
+  else if (typeof input.to === 'string') toItems = input.to.split(EMAIL_ADDRESS_SEPARATORS);
+  else toItems = [];
+  const to = [];
+  const seenTo = new Set();
+  let toInvalid = false;
+  for (const item of toItems) {
+    if (typeof item !== 'string') {
+      toInvalid = true;
+      continue;
+    }
+    const address = item.trim();
+    if (!address) {
+      if (Array.isArray(input.to)) toInvalid = true;
+      continue;
+    }
+    if (hasControlChars(address) || !BASIC_EMAIL_RE.test(address)) {
+      toInvalid = true;
+      continue;
+    }
+    const key = address.toLowerCase();
+    if (seenTo.has(key)) continue;
+    seenTo.add(key);
+    to.push(address);
+  }
+  if (toInvalid) errors.push('收件邮箱格式不正确');
+  if (to.length === 0 && !toInvalid) errors.push('请至少填写一个收件邮箱');
+
+  let smtpHost;
+  if (input.smtpHost !== undefined) {
+    const host = typeof input.smtpHost === 'string' ? input.smtpHost.trim() : '';
+    if (!host || /[\s\0-\x1f\x7f]/.test(host)) errors.push('SMTP 服务器不能为空且不能包含空白或控制字符');
+    else smtpHost = host;
+  }
+  let smtpPort;
+  if (input.smtpPort !== undefined) {
+    const rawPort =
+      typeof input.smtpPort === 'string' && /^\d+$/.test(input.smtpPort.trim())
+        ? Number(input.smtpPort.trim())
+        : input.smtpPort;
+    if (!Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) errors.push('SMTP 端口必须是 1–65535 的整数');
+    else smtpPort = rawPort;
+  }
+  let smtpSecurity;
+  if (input.smtpSecurity !== undefined) {
+    if (!EMAIL_SECURITY_VALUES.has(input.smtpSecurity)) errors.push('SMTP 加密方式只能是 ssl、starttls 或 none');
+    else smtpSecurity = input.smtpSecurity;
+  }
+  let password;
+  if (input.password !== undefined && input.password !== null) {
+    if (typeof input.password !== 'string') {
+      errors.push('SMTP 授权码格式不正确');
+    } else if (input.password.length > 0) {
+      if (input.password.length > 4096 || hasControlChars(input.password)) errors.push('SMTP 授权码不能包含控制字符');
+      else password = input.password;
+    }
+  }
+
+  let existed = false;
+  let existing = null;
+  let text;
+  try {
+    text = fs.readFileSync(paths.configPath, 'utf8');
+    existed = true;
+  } catch (error) {
+    if (/** @type {NodeJS.ErrnoException} */ (error).code !== 'ENOENT') {
+      return { ok: false, error: '无法读取现有核心配置文件，未做任何修改。' };
+    }
+  }
+  if (existed) {
+    try {
+      existing = JSON.parse(text);
+    } catch {
+      return { ok: false, error: '现有核心配置文件 config.json 不是合法 JSON，未做任何修改。' };
+    }
+    if (!isRecord(existing)) {
+      return { ok: false, error: '现有核心配置文件 config.json 顶层必须是对象，未做任何修改。' };
+    }
+    if (existing.channel !== undefined && existing.channel !== 'email') {
+      return { ok: false, error: '现有核心配置的 channel 不是 email，未做任何修改。' };
+    }
+  }
+  const existingPassword = existing && typeof existing.password === 'string' ? existing.password : '';
+  if (!password && !existingPassword) errors.push('请填写 SMTP 授权码（应用专用密码）');
+  if (errors.length > 0) return { ok: false, error: `${errors.join('；')}。` };
+
+  const next = existing ? { ...existing } : {};
+  if (next.channel === undefined) next.channel = 'email';
+  if (smtpHost !== undefined) next.smtp_host = smtpHost;
+  else if (typeof next.smtp_host !== 'string' || !next.smtp_host.trim()) next.smtp_host = SMTP_DEFAULTS.host;
+  if (smtpPort !== undefined) next.smtp_port = smtpPort;
+  else if (!Number.isInteger(next.smtp_port) || next.smtp_port < 1 || next.smtp_port > 65535) {
+    next.smtp_port = SMTP_DEFAULTS.port;
+  }
+  if (smtpSecurity !== undefined) next.smtp_security = smtpSecurity;
+  else if (!EMAIL_SECURITY_VALUES.has(next.smtp_security)) next.smtp_security = SMTP_DEFAULTS.security;
+  next.username = from;
+  next.from = from;
+  next.to = to;
+  if (password !== undefined) next.password = password;
+  if (!existed) {
+    const pluginDataDirRaw = configField(config, 'dataDir');
+    if (
+      typeof pluginDataDirRaw === 'string' &&
+      pluginDataDirRaw.trim() &&
+      path.isAbsolute(pluginDataDirRaw.trim())
+    ) {
+      next.data_dir = path.resolve(pluginDataDirRaw.trim());
+    }
+    if (next.wake_command === undefined) next.wake_command = [];
+  }
+
+  const dir = path.dirname(paths.configPath);
+  if (!fs.existsSync(dir)) {
+    return { ok: false, error: '核心配置文件所在目录不存在，未做任何修改。' };
+  }
+  const tmp = path.join(dir, `.${path.basename(paths.configPath)}.${process.pid}.${randomUUID()}.tmp`);
+  let fd;
+  try {
+    fd = fs.openSync(tmp, 'wx', 0o600);
+    fs.writeFileSync(fd, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    try {
+      fs.chmodSync(tmp, 0o600);
+    } catch {
+      // Best effort: chmod is not meaningful on every platform.
+    }
+    fs.renameSync(tmp, paths.configPath);
+  } catch {
+    if (fd !== undefined) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // Ignore close failures while reporting the write failure.
+      }
+    }
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup failures.
+    }
+    return { ok: false, error: '保存邮件设置失败，未改动现有配置。' };
+  }
+  return { ok: true, path: paths.configPath, passwordSet: Boolean(next.password) };
+}
+
+/**
+ * Ask the core to send a real test mail (`agent_notify.py test-mail`). The
+ * password stays in config.json: it is never put on the command line or in
+ * the child environment. Output is redacted against the stored password as
+ * defense in depth and truncated before being returned to the page.
+ *
+ * @param {any} config
+ * @param {Record<string, string | undefined>} [env]
+ * @param {{ spawnImpl?: Function, timeoutMs?: number }} [options]
+ * @returns {Promise<{ ok: true, message: string } | { ok: false, error: string }>}
+ */
+export function runEmailTestSend(config, env = process.env, options = {}) {
+  const paths = resolveCorePaths(config, env);
+  if (!paths.ok) return Promise.resolve({ ok: false, error: paths.error });
+  if (!fs.existsSync(paths.scriptPath)) {
+    return Promise.resolve({ ok: false, error: '找不到核心脚本 agent_notify.py，请在高级设置填写核心配置文件路径。' });
+  }
+  if (!fs.existsSync(paths.configPath)) {
+    return Promise.resolve({ ok: false, error: '尚未配置核心配置文件 config.json，请先保存邮件设置。' });
+  }
+  const pythonRaw = configField(config, 'pythonPath');
+  const python = typeof pythonRaw === 'string' && pythonRaw.trim() ? pythonRaw.trim() : 'python';
+  if (python.includes('\0')) return Promise.resolve({ ok: false, error: 'Python 路径不合法。' });
+
+  let secret = '';
+  try {
+    const raw = JSON.parse(fs.readFileSync(paths.configPath, 'utf8'));
+    if (isRecord(raw) && typeof raw.password === 'string') secret = raw.password;
+  } catch {
+    // The core reports config problems itself; no secret to redact.
+  }
+  const scrub = (value) => (secret ? value.split(secret).join('***') : value);
+
+  const spawnImpl = typeof options.spawnImpl === 'function' ? options.spawnImpl : spawnChild;
+  const timeoutMs =
+    Number.isInteger(options.timeoutMs) && options.timeoutMs > 0 ? options.timeoutMs : EMAIL_TEST_TIMEOUT_MS;
+  return new Promise((resolve) => {
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    let timer = null;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(value);
+    };
+    let child;
+    try {
+      child = spawnImpl(python, [paths.scriptPath, 'test-mail'], {
+        env: { ...(env || {}), AGENT_NOTIFY_CONFIG: paths.configPath, PYTHONIOENCODING: 'utf-8' },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+      });
+    } catch {
+      finish({ ok: false, error: '无法启动测试发信进程，请检查 Python 路径与核心脚本。' });
+      return;
+    }
+    const collect = (current, chunk) => {
+      if (current.length >= EMAIL_OUTPUT_LIMIT) return current;
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      return (current + text).slice(0, EMAIL_OUTPUT_LIMIT);
+    };
+    if (child.stdout && typeof child.stdout.on === 'function') {
+      child.stdout.on('data', (chunk) => {
+        stdout = collect(stdout, chunk);
+      });
+    }
+    if (child.stderr && typeof child.stderr.on === 'function') {
+      child.stderr.on('data', (chunk) => {
+        stderr = collect(stderr, chunk);
+      });
+    }
+    timer = setTimeout(() => {
+      try {
+        if (typeof child.kill === 'function') child.kill();
+      } catch {
+        // The process may have exited already.
+      }
+      finish({ ok: false, error: `测试发信超时（${Math.round(timeoutMs / 1000)} 秒），请检查 SMTP 服务器与网络。` });
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    child.on('error', () =>
+      finish({ ok: false, error: '找不到 Python 解释器，请检查 PATH 或在高级设置填写 Python 路径。' }),
+    );
+    child.on('close', (code, signal) => {
+      if (settled) return;
+      const lines = `${stdout}`.trim().split(/\r?\n/).filter((line) => line.trim());
+      const errorLines = `${stderr}`.trim().split(/\r?\n/).filter((line) => line.trim());
+      const lastLine = (list) => (list.length > 0 ? scrub(list[list.length - 1].trim()).slice(0, EMAIL_RESULT_LIMIT) : '');
+      if (code === 0) {
+        finish({ ok: true, message: lastLine(lines) || '测试邮件已发送。' });
+      } else if (signal) {
+        finish({ ok: false, error: `测试发信被中断（${signal}）。` });
+      } else {
+        finish({ ok: false, error: lastLine(errorLines) || lastLine(lines) || `测试发信失败（退出码 ${code}）。` });
+      }
+    });
+  });
+}
+
+function sameOrigin(req) {
+  const origin = req && req.headers ? req.headers.origin : undefined;
+  if (origin === undefined || origin === null || origin === '') return true;
+  const host = req.headers.host;
+  if (typeof origin !== 'string' || typeof host !== 'string') return false;
+  try {
+    return new URL(origin).host.toLowerCase() === host.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+function isJsonContentType(req) {
+  const header = req && req.headers ? req.headers['content-type'] : undefined;
+  return typeof header === 'string' && header.split(';')[0].trim().toLowerCase() === 'application/json';
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let size = 0;
+    let tooLarge = false;
+    const chunks = [];
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    req.on('data', (chunk) => {
+      if (settled) return;
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk));
+      size += buf.length;
+      if (size > EMAIL_BODY_LIMIT) {
+        tooLarge = true;
+        chunks.length = 0;
+        return;
+      }
+      if (!tooLarge) chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      if (tooLarge) {
+        finish({ ok: false, status: 413, error: '请求内容过大。' });
+        return;
+      }
+      const text = Buffer.concat(chunks).toString('utf8');
+      if (!text.trim()) {
+        finish({ ok: false, status: 400, error: '请求内容不能为空。' });
+        return;
+      }
+      try {
+        finish({ ok: true, value: JSON.parse(text) });
+      } catch {
+        finish({ ok: false, status: 400, error: '请求内容不是合法 JSON。' });
+      }
+    });
+    req.on('error', () => finish({ ok: false, status: 400, error: '读取请求内容失败。' }));
+    req.on('aborted', () => finish({ ok: false, status: 400, error: '读取请求内容失败。' }));
+  });
+}
+
+function sendJson(res, status, payload, extraHeaders) {
+  try {
+    const headers = { ...EMAIL_JSON_HEADERS, ...(extraHeaders || {}) };
+    if (typeof res.writeHead === 'function') res.writeHead(status, headers);
+    else if (typeof res.setHeader === 'function') {
+      for (const [key, value] of Object.entries(headers)) res.setHeader(key, value);
+      res.statusCode = status;
+    }
+    res.end(JSON.stringify(payload));
+  } catch {
+    // The response may already be closed.
+  }
+}
+
+/**
+ * HTTP handler for `/agent-notify/email`: GET returns the redacted mail
+ * settings; POST validates and saves them into the core's config.json.
+ * The webserver requires an authenticated Peer; POST additionally rejects
+ * cross-origin requests and non-JSON bodies.
+ *
+ * @param {any} config
+ * @param {{ env?: Record<string, string | undefined>, log?: Function }} [deps]
+ */
+export function createEmailHandler(config, deps = {}) {
+  const env = deps.env || process.env;
+  const log = typeof deps.log === 'function' ? deps.log : () => {};
+  return async (req, res) => {
+    try {
+      const method = typeof req?.method === 'string' ? req.method.toUpperCase() : 'GET';
+      if (method === 'GET' || method === 'HEAD') {
+        const result = readEmailSettings(config, env);
+        sendJson(res, result.ok ? 200 : 500, result);
+        return;
+      }
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '不支持的请求方法。' }, { allow: 'GET, POST' });
+        return;
+      }
+      if (!sameOrigin(req)) {
+        sendJson(res, 403, { ok: false, error: '拒绝跨源请求。' });
+        return;
+      }
+      if (!isJsonContentType(req)) {
+        sendJson(res, 415, { ok: false, error: '请求必须是 application/json。' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: body.error });
+        return;
+      }
+      if (!isRecord(body.value)) {
+        sendJson(res, 400, { ok: false, error: '请求内容必须是 JSON 对象。' });
+        return;
+      }
+      const result = saveEmailSettings(config, body.value, env);
+      if (result.ok) log('info', '邮件设置已保存到核心配置。');
+      sendJson(res, result.ok ? 200 : 400, result);
+    } catch {
+      sendJson(res, 500, { ok: false, error: '处理邮件设置请求失败。' });
+    }
+  };
+}
+
+/**
+ * HTTP handler for `/agent-notify/email/test`: POST asks the core to send a
+ * real test mail. Same guards as the save route; no mail settings are accepted
+ * from the request body.
+ *
+ * @param {any} config
+ * @param {{ env?: Record<string, string | undefined>, log?: Function, spawnImpl?: Function }} [deps]
+ */
+export function createEmailTestHandler(config, deps = {}) {
+  const env = deps.env || process.env;
+  const log = typeof deps.log === 'function' ? deps.log : () => {};
+  const spawnImpl = deps.spawnImpl;
+  return async (req, res) => {
+    try {
+      const method = typeof req?.method === 'string' ? req.method.toUpperCase() : 'POST';
+      if (method !== 'POST') {
+        sendJson(res, 405, { ok: false, error: '仅支持 POST。' }, { allow: 'POST' });
+        return;
+      }
+      if (!sameOrigin(req)) {
+        sendJson(res, 403, { ok: false, error: '拒绝跨源请求。' });
+        return;
+      }
+      if (!isJsonContentType(req)) {
+        sendJson(res, 415, { ok: false, error: '请求必须是 application/json。' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      if (!body.ok) {
+        sendJson(res, body.status, { ok: false, error: body.error });
+        return;
+      }
+      const result = await runEmailTestSend(config, env, { spawnImpl });
+      if (result.ok) log('info', '测试邮件已发送。');
+      else log('warn', '测试邮件发送失败。');
+      sendJson(res, result.ok ? 200 : 502, result);
+    } catch {
+      sendJson(res, 500, { ok: false, error: '处理测试发信请求失败。' });
     }
   };
 }
@@ -1306,12 +1904,60 @@ export function apply(ctx, config) {
       if (!webCtx || typeof webCtx.effect !== 'function') return;
       webCtx.effect(() => {
         if (!webCtx.webServer || typeof webCtx.webServer.register !== 'function') return undefined;
-        return webCtx.webServer.register({
-          kind: 'exact',
-          path: '/agent-notify/projects',
-          resource: createProjectsResource(config),
-        });
-      }, 'dsh-agent-notify: registered projects route');
+        const disposers = [];
+        try {
+          disposers.push(
+            webCtx.webServer.register(
+              {
+                kind: 'exact',
+                path: '/agent-notify/projects',
+                resource: createProjectsResource(config),
+              },
+              'dsh-agent-notify: registered projects route',
+            ),
+          );
+          disposers.push(
+            webCtx.webServer.register(
+              {
+                kind: 'exact',
+                path: EMAIL_ROUTE,
+                auth: 'required',
+                handler: createEmailHandler(config, { log }),
+              },
+              'dsh-agent-notify: email settings route',
+            ),
+          );
+          disposers.push(
+            webCtx.webServer.register(
+              {
+                kind: 'exact',
+                path: EMAIL_TEST_ROUTE,
+                auth: 'required',
+                handler: createEmailTestHandler(config, { log }),
+              },
+              'dsh-agent-notify: email test route',
+            ),
+          );
+        } catch (error) {
+          for (const dispose of disposers) {
+            try {
+              if (typeof dispose === 'function') dispose();
+            } catch {
+              // Ignore cleanup failures while reporting the registration error.
+            }
+          }
+          throw error;
+        }
+        return () => {
+          for (const dispose of disposers) {
+            try {
+              if (typeof dispose === 'function') dispose();
+            } catch {
+              // Ignore disposal failures.
+            }
+          }
+        };
+      }, 'dsh-agent-notify: local routes');
     });
   }
 }

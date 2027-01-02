@@ -7,7 +7,10 @@ window.__ModuleLoader__.load({
 
     const ROW_ID = 'agent-notify-wake'
     const ROUTE = '/agent-notify/projects'
+    const EMAIL_ROUTE = '/agent-notify/email'
+    const EMAIL_TEST_ROUTE = '/agent-notify/email/test'
     const PROJECT_RE = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/
+    const EMAIL_RE = /^[^@\s]+@[^@\s]+$/
 
     function isAbsolutePath(raw) {
       const value = String(raw == null ? '' : raw).trim()
@@ -83,6 +86,18 @@ window.__ModuleLoader__.load({
       const [confirmDelete, setConfirmDelete] = useState(null)
       const [busy, setBusy] = useState(false)
       const [registered, setRegistered] = useState({ loading: false, ok: null, error: null, projects: [] })
+
+      const [email, setEmail] = useState({ loading: false, ok: null, error: null, data: null })
+      const [emailDraft, setEmailDraft] = useState({
+        from: '', to: '', password: '', smtpHost: 'smtp.gmail.com', smtpPort: '465', smtpSecurity: 'ssl',
+      })
+      const [emailBusy, setEmailBusy] = useState(false)
+      const [emailMessage, setEmailMessage] = useState(null)
+      const [advancedOpen, setAdvancedOpen] = useState(false)
+      const [pathsDraft, setPathsDraft] = useState({ coreConfigPath: '', pythonPath: '' })
+      useEffect(() => {
+        setPathsDraft({ coreConfigPath: value.coreConfigPath || '', pythonPath: value.pythonPath || '' })
+      }, [value.coreConfigPath, value.pythonPath])
 
       const ready = snap && snap.status === 'ready'
       const writable = ready && snap.writable !== false
@@ -202,6 +217,140 @@ window.__ModuleLoader__.load({
       }, [])
       useEffect(() => { loadRegistered() }, [loadRegistered, value.dataDir])
 
+      const loadEmail = React.useCallback(async () => {
+        setEmail((e) => ({ ...e, loading: true, error: null }))
+        try {
+          const res = await fetch(EMAIL_ROUTE, { credentials: 'include', headers: { accept: 'application/json' } })
+          const text = await res.text()
+          let data = null
+          try { data = JSON.parse(text) } catch { data = null }
+          if (!res.ok || !data || data.ok !== true) {
+            setEmail({ loading: false, ok: false, error: (data && data.error) || `HTTP ${res.status}`, data: null })
+            return
+          }
+          setEmail({ loading: false, ok: true, error: null, data })
+          setEmailDraft({
+            from: data.from || '',
+            to: Array.isArray(data.to) ? data.to.join(', ') : '',
+            password: '',
+            smtpHost: data.smtpHost || 'smtp.gmail.com',
+            smtpPort: String(data.smtpPort || 465),
+            smtpSecurity: data.smtpSecurity || 'ssl',
+          })
+        } catch (error) {
+          setEmail({ loading: false, ok: false, error: String((error && error.message) || error), data: null })
+        }
+      }, [])
+      useEffect(() => { loadEmail() }, [loadEmail, value.coreConfigPath, value.pythonPath])
+
+      async function mutatePluginFields(ops) {
+        if (!form || typeof form.mutate !== 'function') return { ok: false, error: '没有可用的表单对象' }
+        setEmailBusy(true)
+        try {
+          const accepted = await form.mutate(ops, revision)
+          if (accepted) return { ok: true }
+          return { ok: false, error: '保存被拒绝（可能是版本冲突或校验失败），请重试' }
+        } catch (error) {
+          return { ok: false, error: '保存失败：' + String((error && error.message) || error) }
+        } finally {
+          setEmailBusy(false)
+        }
+      }
+
+      async function savePaths() {
+        const coreConfigPath = (pathsDraft.coreConfigPath || '').trim()
+        const pythonPath = (pathsDraft.pythonPath || '').trim()
+        if (coreConfigPath && !isAbsolutePath(coreConfigPath)) {
+          setEmailMessage({ kind: 'error', text: '核心配置文件路径必须是绝对路径（留空表示自动探测）' })
+          return
+        }
+        const result = await mutatePluginFields([
+          { op: 'set', path: ['coreConfigPath'], value: coreConfigPath },
+          { op: 'set', path: ['pythonPath'], value: pythonPath },
+        ])
+        setEmailMessage(result.ok ? { kind: 'ok', text: '高级路径设置已保存' } : { kind: 'error', text: result.error })
+      }
+
+      async function saveEmail() {
+        const from = emailDraft.from.trim()
+        const toList = emailDraft.to.split(/[,，;\n]/).map((s) => s.trim()).filter((s) => s.length > 0)
+        if (!from) { setEmailMessage({ kind: 'error', text: '请填写发信邮箱' }); return }
+        if (!EMAIL_RE.test(from)) { setEmailMessage({ kind: 'error', text: '发信邮箱格式不正确' }); return }
+        if (toList.length === 0) { setEmailMessage({ kind: 'error', text: '请至少填写一个收件邮箱' }); return }
+        if (toList.some((a) => !EMAIL_RE.test(a))) { setEmailMessage({ kind: 'error', text: '收件邮箱格式不正确' }); return }
+        const portText = String(emailDraft.smtpPort == null ? '' : emailDraft.smtpPort).trim()
+        const port = Number(portText)
+        if (!/^\d+$/.test(portText) || !Number.isInteger(port) || port < 1 || port > 65535) {
+          setEmailMessage({ kind: 'error', text: 'SMTP 端口必须是 1–65535 的整数' })
+          return
+        }
+        const passwordSet = !!(email.data && email.data.passwordSet)
+        if (!emailDraft.password && !passwordSet) {
+          setEmailMessage({ kind: 'error', text: '请填写 SMTP 授权码（应用专用密码）' })
+          return
+        }
+        const payload = {
+          from,
+          to: toList,
+          smtpHost: String(emailDraft.smtpHost || '').trim(),
+          smtpPort: port,
+          smtpSecurity: emailDraft.smtpSecurity || 'ssl',
+        }
+        if (emailDraft.password) payload.password = emailDraft.password
+        setEmailBusy(true)
+        try {
+          const res = await fetch(EMAIL_ROUTE, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify(payload),
+          })
+          const text = await res.text()
+          let data = null
+          try { data = JSON.parse(text) } catch { data = null }
+          if (!res.ok || !data || data.ok !== true) {
+            setEmailMessage({ kind: 'error', text: (data && data.error) || `保存失败（HTTP ${res.status}）` })
+            return
+          }
+          setEmailDraft((d) => ({ ...d, password: '' }))
+          setEmailMessage({ kind: 'ok', text: '邮件设置已保存到 config.json' })
+          await loadEmail()
+        } catch (error) {
+          setEmailMessage({ kind: 'error', text: '保存失败：' + String((error && error.message) || error) })
+        } finally {
+          setEmailBusy(false)
+        }
+      }
+
+      async function testEmail() {
+        if (!email.data || !email.data.exists) {
+          setEmailMessage({ kind: 'error', text: '尚未配置核心配置文件，请先保存邮件设置' })
+          return
+        }
+        setEmailBusy(true)
+        setEmailMessage({ kind: 'ok', text: '正在发送测试邮件…' })
+        try {
+          const res = await fetch(EMAIL_TEST_ROUTE, {
+            method: 'POST',
+            credentials: 'include',
+            headers: { 'content-type': 'application/json', accept: 'application/json' },
+            body: '{}',
+          })
+          const text = await res.text()
+          let data = null
+          try { data = JSON.parse(text) } catch { data = null }
+          if (res.ok && data && data.ok === true) {
+            setEmailMessage({ kind: 'ok', text: data.message || '测试邮件已发送。' })
+          } else {
+            setEmailMessage({ kind: 'error', text: (data && data.error) || `测试发信失败（HTTP ${res.status}）` })
+          }
+        } catch (error) {
+          setEmailMessage({ kind: 'error', text: '测试发信失败：' + String((error && error.message) || error) })
+        } finally {
+          setEmailBusy(false)
+        }
+      }
+
       const sessionOptions = ids.map((id) => {
         const s = byId[id] || {}
         const title = s.displayTitle || s.title || s.name || '(未命名)'
@@ -304,6 +453,61 @@ window.__ModuleLoader__.load({
           registeredNames.length > 0
             ? h('div', { style: { marginTop: '8px' } }, registeredNames.map((name) => h('button', { key: name, type: 'button', style: styles.chip, disabled: !writable || busy, title: '填入项目名', onClick: () => setDraft((d) => ({ ...d, project: name })) }, name)))
             : null,
+        ),
+
+        h('div', { style: styles.section },
+          h('div', { style: styles.subTitle }, '邮件通知（核心 config.json）'),
+          h('div', { style: styles.hint }, '配置 Agent Notify 核心的邮件通道；保存后下一次通知立即生效。SMTP 授权码只写入核心 config.json 的 password 字段，页面只显示是否已设置，永不回显。'),
+          email.loading && !email.data ? h('div', { style: styles.hint }, '正在读取邮件设置…') : null,
+          email.error ? h('div', { style: styles.error }, `读取失败：${email.error}`) : null,
+          email.data
+            ? h('div', { style: styles.hint }, `配置文件：${email.data.path}${email.data.exists ? '' : '（尚不存在，保存后创建）'}`)
+            : null,
+          email.data && email.data.usernameMatchesFrom === false
+            ? h('div', { style: styles.warn }, '核心配置的 username 与 from 不一致；保存后会把 username 改为发信邮箱（否则无法登录 SMTP）。')
+            : null,
+          email.data && email.data.dataDirMatchesPlugin === false
+            ? h('div', { style: styles.warn }, '提示：核心 config.json 的 data_dir 与插件的数据目录不一致；这里不会改动它。')
+            : null,
+          h('div', { style: styles.row },
+            field('发信邮箱（同时作为 SMTP 用户名）',
+              h('input', { style: styles.input, value: emailDraft.from, disabled: emailBusy, placeholder: 'you@example.com', onChange: (e) => setEmailDraft((d) => ({ ...d, from: e.target.value })) })),
+            field('收件邮箱（多个用英文逗号分隔）',
+              h('input', { style: styles.input, value: emailDraft.to, disabled: emailBusy, placeholder: 'a@example.com, b@example.com', onChange: (e) => setEmailDraft((d) => ({ ...d, to: e.target.value })) })),
+          ),
+          field(email.data && email.data.passwordSet ? 'SMTP 授权码（已设置；留空保持不变）' : 'SMTP 授权码（应用专用密码，必填）',
+            h('input', { type: 'password', autoComplete: 'new-password', style: styles.input, value: emailDraft.password, disabled: emailBusy, placeholder: email.data && email.data.passwordSet ? '已设置（不回显），留空保持不变' : '请输入应用专用密码', onChange: (e) => setEmailDraft((d) => ({ ...d, password: e.target.value })) })),
+          h('div', { style: styles.row },
+            h('button', { type: 'button', style: styles.button, disabled: emailBusy, onClick: saveEmail }, emailBusy ? '处理中…' : '保存邮件设置'),
+            h('button', { type: 'button', style: styles.button, disabled: emailBusy || !email.data || !email.data.exists, onClick: testEmail }, '发送测试邮件'),
+            h('button', { type: 'button', style: styles.button, disabled: emailBusy, onClick: loadEmail }, '重新读取'),
+          ),
+          h('div', { style: styles.hint }, '「发送测试邮件」会真实发送一封测试邮件到上述收件人：读取已保存的 config.json，不会使用未保存的输入，也不会写入项目状态或日志。'),
+          emailMessage ? h('div', { style: emailMessage.kind === 'ok' ? styles.ok : styles.error }, emailMessage.text) : null,
+          h('div', { style: { height: '10px' } }),
+          h('button', { type: 'button', style: styles.button, onClick: () => setAdvancedOpen((v) => !v) }, advancedOpen ? '收起高级设置' : '高级设置（SMTP 服务器/端口/加密方式、核心路径）'),
+          advancedOpen ? h('div', { style: { marginTop: '10px' } },
+            h('div', { style: styles.row },
+              field('SMTP 服务器',
+                h('input', { style: styles.input, value: emailDraft.smtpHost, disabled: emailBusy, placeholder: 'smtp.gmail.com', onChange: (e) => setEmailDraft((d) => ({ ...d, smtpHost: e.target.value })) })),
+              field('端口',
+                h('input', { style: styles.input, value: emailDraft.smtpPort, disabled: emailBusy, placeholder: '465', onChange: (e) => setEmailDraft((d) => ({ ...d, smtpPort: e.target.value })) })),
+              field('加密方式',
+                h('select', { style: styles.input, value: emailDraft.smtpSecurity, disabled: emailBusy, onChange: (e) => setEmailDraft((d) => ({ ...d, smtpSecurity: e.target.value })) },
+                  h('option', { value: 'ssl' }, 'ssl（默认，465）'),
+                  h('option', { value: 'starttls' }, 'starttls（587）'),
+                  h('option', { value: 'none' }, 'none（不加密）'))),
+            ),
+            h('div', { style: styles.hint }, '默认使用 smtp.gmail.com:465（ssl）。'),
+            h('div', { style: styles.row },
+              field('核心配置文件路径（留空 = 插件目录上一级的 config.json）',
+                h('input', { style: styles.input, value: pathsDraft.coreConfigPath, disabled: !writable || busy || emailBusy, placeholder: '留空自动探测', onChange: (e) => setPathsDraft((p) => ({ ...p, coreConfigPath: e.target.value })) })),
+              field('Python 解释器（留空 = python）',
+                h('input', { style: styles.input, value: pathsDraft.pythonPath, disabled: !writable || busy || emailBusy, placeholder: 'python', onChange: (e) => setPathsDraft((p) => ({ ...p, pythonPath: e.target.value })) })),
+            ),
+            h('button', { type: 'button', style: styles.button, disabled: !writable || busy || emailBusy, onClick: savePaths }, '保存路径设置'),
+            h('div', { style: styles.hint }, '路径设置保存在本插件的配置里（属于 DSH profile 配置）。保存后会自动重新读取邮件设置。'),
+          ) : null,
         ),
       )
     }

@@ -4,12 +4,12 @@
 
 Agent Notify is a local MCP server with a small local collaboration CLI. When an AI agent finishes a task, gets blocked, fails, or needs a decision, it can notify a recipient by email. A supervisor can also write a local instruction for an agent project, and the agent can wait for and acknowledge it.
 
-Current version: **0.4.1**. It exposes two MCP tools:
+Current version: **0.5.0**. It exposes two MCP tools:
 
 - `notify` — send an email notification; optionally attach it to a registered project, archive it, and get a notification ID back.
 - `wait_instruction` — wait for the next instruction of a registered project and acknowledge delivered instructions.
 
-Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 added the interactive `setup` configuration wizard; version 0.4.0 added the optional DeepSeek Harness companion plugin `dsh-agent-notify`, which wakes a mapped idle session when its project has an unclaimed instruction; version 0.4.1 adds a settings page for the plugin (manual mappings, data directory, enable and pause switches) and wake suppression (control suppression, startup backlog, window budget, and a runtime state file). The current version sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
+Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 added the interactive `setup` configuration wizard; version 0.4.0 added the optional DeepSeek Harness companion plugin `dsh-agent-notify`, which wakes a mapped idle session when its project has an unclaimed instruction; version 0.4.1 adds a settings page for the plugin (manual mappings, data directory, enable and pause switches) and wake suppression (control suppression, startup backlog, window budget, and a runtime state file); version 0.5.0 adds an email settings section to the plugin settings page (read and save the core `config.json` sender/recipient addresses, app password, and SMTP parameters, and send a test mail) plus a core `test-mail` subcommand. The current version sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
 
 ## Use cases
 
@@ -18,6 +18,8 @@ Version 0.3.0 added the project registry, read-only inspection, the optional loc
 - Ask a question by email instead of silently stalling.
 - Share one installation among several projects, separated by project identifiers.
 - Close the loop: a supervisor writes an instruction with `instruct`, the agent receives it with `wait_instruction`, reports back with `notify`, and waits for the next instruction.
+- Built for Muse app dispatching work to DSH: Muse receives DSH completion, blocked, or question notices in its dedicated mailbox; long-term memory, scheduled tasks, and mobile access let the supervisor review and dispatch away from the computer while DSH runs locally. The advantage is a closed loop that does not need someone sitting at the machine, with notices landing in the supervisor's familiar mailbox.
+- For one-way email notices only (no DSH execution or back-and-forth collaboration), `notify` / `wait_instruction` alone suffice; the companion plugin and waking are not needed.
 
 ## Requirements
 
@@ -163,6 +165,9 @@ Examples:
 # Generate or overwrite the local config interactively (hidden password; login check only, no mail)
 python agent_notify.py setup
 
+# Send one real test email (writes no state, log, or rate-limit record)
+python agent_notify.py test-mail
+
 # Register with an optional project directory (appends protocol text to AGENTS.md there)
 python agent_notify.py register my-project --path C:\work\my-project
 
@@ -284,7 +289,7 @@ If the server already exists from the UI, add only `toolCallTimeoutMs` to its `c
 
 ## Optional companion plugin: wake an idle DSH session
 
-`dsh-agent-notify` is an optional DeepSeek Harness plugin added in v0.4.0 and completed in v0.4.1. It covers one cold-start gap: an instruction has been written to a project, but the DSH session that owns the project is idle and nobody calls `wait_instruction`. When the plugin sees an unclaimed instruction for a mapped project, it asks the mapped idle session to claim it; a pause switch, control suppression, startup backlog, and a window budget keep it from becoming a nuisance.
+`dsh-agent-notify` is an optional DeepSeek Harness plugin added in v0.4.0 and completed in v0.4.1 and v0.5.0. It covers one cold-start gap: an instruction has been written to a project, but the DSH session that owns the project is idle and nobody calls `wait_instruction`. When the plugin sees an unclaimed instruction for a mapped project, it asks the mapped idle session to claim it; a pause switch, control suppression, startup backlog, and a window budget keep it from becoming a nuisance. Since v0.5.0 the same settings page can also read and save the core `config.json` mail settings and send a test mail.
 
 This is a DSH companion plugin, not another MCP server, and it does not replace the core server described above. Users of other MCP clients, or anyone who does not need automatic waking, can skip it entirely. It is disabled by default.
 
@@ -300,7 +305,7 @@ Requirements:
 2. Open DeepSeek Harness → Plugins → Add plugin, choose the local directory `agent-notify\dsh-agent-notify`, and finish installation. The exact local-install entry may differ between DSH versions; the version's own local-plugin installation method is also fine.
 3. The installed list should show “Agent Notify 会话唤醒” (package `dsh-agent-notify`). It starts disabled.
 
-### 2. Configure on the plugin settings page (v0.4.1)
+### 2. Configure on the plugin settings page (v0.4.1 / v0.5.0)
 
 Open “Agent Notify 会话唤醒” on the Plugins page and click **Configure** on its settings page to finish all configuration without editing `cordis.patch.yml` by hand:
 
@@ -313,9 +318,22 @@ Open “Agent Notify 会话唤醒” on the Plugins page and click **Configure**
 - Keys in `projects` are lowercase project names that must be registered in core; values are existing DSH session IDs. Multiple projects are evaluated independently. With no usable mapping or with conflicting mappings the plugin wakes nobody and logs a visible warning.
 - Keep the core MCP connector working: the actual claim still comes from `wait_instruction`.
 
+#### Email settings (v0.5.0)
+
+The settings page adds an “邮件通知（核心 config.json）” (email notifications, core config.json) section for the core Agent Notify mail channel; the wake monitor itself still never reads `config.json`:
+
+- **Sender address**: maps to `username` in `config.json` and doubles as the SMTP user name. The page warns that if it differs from the existing `from`, saving changes `username` to the sender address (otherwise SMTP login fails).
+- **Recipients**: maps to `to`; multiple addresses are allowed (separated by ASCII comma, Chinese comma, semicolon, or newline). At least one is required and malformed addresses are rejected.
+- **SMTP app password**: maps to `password`, written only to the core `config.json`. The page only shows whether one is set (`passwordSet`) and never echoes it; leave blank while set to keep it unchanged, and it is required when none is set. The password never appears in HTTP responses, error messages, child-process arguments, or environment variables.
+- **Save email settings**: validates that the existing `config.json` parses and that new values are valid; unknown keys in the file are preserved and only form fields change; an unparseable file or invalid values are refused without overwriting. Saves take effect for the next notification immediately (core reads `config.json` on every send). A mismatch between the core `data_dir` and the plugin data directory is only a notice and is not changed.
+- **Send test mail**: calls the core `test-mail` to really send one test email (subject `[question] Agent Notify 邮箱配置测试`, body explaining use cases and advantages) without writing project state, logs, rate-limit records, or the data directory; failures return a scrubbed error.
+- **Advanced settings**: SMTP server, port, and security (Gmail defaults: `smtp.gmail.com` / 465 / `ssl`; `starttls` and `none` are also available); core config file path (`coreConfigPath`, empty means auto-detect `config.json` one level above the plugin directory) and Python interpreter (`pythonPath`, empty means `python`). Path settings are stored in this plugin's configuration, and saving reloads the email settings.
+- **API and security**: `/agent-notify/email` (GET safe view / POST save) and `/agent-notify/email/test` (POST test mail) require same-origin, `Content-Type: application/json`, and a request-body size limit, and keep DSH webServer authentication. Saving and test sending were verified in the DSH desktop GUI (Electron POST compatibility).
+- **Use cases and advantages**: Agent Notify is built for Muse app dispatching work to DSH, with Muse receiving notices in its dedicated mailbox; long-term memory, scheduled tasks, and mobile access let the supervisor review and dispatch away from the computer while DSH runs locally. Compared with editing JSON by hand, the page offers a single source of truth, a write-only app password, preservation of unknown keys, refusal to overwrite a corrupt file, test sending that does not pollute state or logs, and failure scrubbing verified in isolation. Users who only need one-way notices do not need the companion plugin or waking.
+
 ### 3. Behavior and boundaries
 
-- Every 5 seconds the plugin reads the mapped projects' `<dataDir>/<project>/state.json` and `instructions.jsonl`, plus its own runtime state file `<dataDir>/.dsh-agent-notify/wake-state.json`; it does not read `config.json`, passwords, or mail content.
+- Every 5 seconds the plugin reads the mapped projects' `<dataDir>/<project>/state.json` and `instructions.jsonl`, plus its own runtime state file `<dataDir>/.dsh-agent-notify/wake-state.json`; wake checks do not read `config.json`, passwords, or mail content (only the email section of the settings page and test sending read/write the core `config.json`, on user action).
 - Core state decides what is claimed: IDs in `seen_ids`, `consumed_ids`, or `pending` are treated as claimed; expired and invalid instruction lines are ignored. The plugin never claims, acknowledges, or rewrites instructions, state, or the registry.
 - Only unclaimed, unexpired instructions with `type` `instruction` are wake candidates; `stop` and `wait_user` never trigger wakes themselves.
 - **Control suppression**: once a `stop` or `wait_user` is claimed by core (its id appears in `consumed_ids`), the plugin records that control and does not wake, hint, or charge the budget until a later normal instruction (`instruction` with a larger line number, whether claimed or expired) appears. The suppression record is persisted in the runtime state file across plugin restarts/reloads.
@@ -324,7 +342,7 @@ Open “Agent Notify 会话唤醒” on the Plugins page and click **Configure**
 - Only sessions whose status is `idle` are woken; busy or paused sessions are skipped and do not consume an attempt.
 - The runtime state file `<dataDir>/.dsh-agent-notify/wake-state.json` is written atomically (temporary file in the same directory + fsync + rename). A missing file means empty state; a corrupt or unreadable file makes the plugin fail closed: it pauses all automatic waking, does not overwrite the file, and logs a rate-limited warning (at most once per 60 seconds) until the file is repaired or deleted. While paused the plugin neither reads nor writes this file (except clearing it on resume).
 - The wake message contains only the project name and a pointer to `wait_instruction`, never the instruction body; `source.kind` is `user`. The normal wake text is `[Agent Notify] <project> 有新指令，请用 wait_instruction 领取执行。`; the startup backlog hint text is `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。`
-- The plugin sends no email and does not call `notify`, read mail settings, create sessions, or acknowledge instructions. Disabling or removing it only stops waking; core MCP tools and pending instructions remain.
+- The wake monitor sends no email, does not call `notify`, create sessions, or acknowledge instructions; only when the user clicks “Send test mail” on the settings page does the plugin call the core `test-mail` to really send one test email. Disabling or removing it only stops waking; core MCP tools and pending instructions remain.
 - It is not a general-purpose background scheduler. It runs inside DSH and does not serve other MCP clients.
 
 ### 4. Local acceptance and removal
@@ -332,6 +350,8 @@ Open “Agent Notify 会话唤醒” on the Plugins page and click **Configure**
 The v0.4.0 acceptance run on Windows (+09:00) used DSH **0.4.0-rc.2** with an isolated temporary data directory, temporary registered project `wake_v04_test`, temporary test MCP connector, and a separate test session. After instruction `instr-20270102-025132-263cd5` was written, automatic wake was injected once the session was idle; the test session claimed and acknowledged it through the temporary MCP connector with `wait_instruction`. No real mail configuration was used and no mail was sent. Temporary mappings, test connector, test session, and temporary data were removed afterward; the plugin remains disabled by default.
 
 The v0.4.1 acceptance run used the same Windows, +09:00, and DSH **0.4.0-rc.2** environment: the settings page added, edited, and deleted the data directory, enable/pause switches, and project↔session mappings, rejected conflicts and invalid input, and applied saves immediately; while paused the plugin did not poll, wake, or write its state file, and resuming cleared control suppression, startup backlog, and the window budget; a claimed `stop`/`wait_user` suppressed later wakes and a new `instruction` lifted the suppression; startup backlog produced a single hint; each project got at most 3 wake attempts per sliding 10-minute window; a corrupt `wake-state.json` caused no wakes and was not overwritten, and waking recovered after repair. All of this was verified with temporary probe data directories and test sessions; real mappings were untouched, `config.json` was not read, no mail was sent, and probe assets were cleaned up. 37 Node tests and 165 Python tests passed.
+
+The v0.5.0 acceptance run used the same Windows, +09:00, and DSH **0.4.0-rc.2** environment: the desktop GUI saved email settings and sent a test mail through the DSH web service inside Electron using POST (verifying Electron POST compatibility); with a temporary `config.json`, a local fake SMTP server, and a sentinel app password it verified that saving applies the sender/recipient addresses, unknown keys are preserved, corrupt JSON (with BOM) is refused without overwriting, the test mail reaches 2 recipients, connection failures return scrubbed errors without leaking the password, and a `data_dir` mismatch is only a notice; test sending created no data directory or log; the real `config.json` was not read and real mappings were untouched, and temporary probe assets were cleaned up. 46 Node tests and 171 Python tests passed.
 
 To stop waking, turn the plugin off in DSH or turn on the pause switch. To remove it, uninstall/delete the plugin and confirm the profile no longer contains `agent-notify-wake`. Removing the plugin does not delete core project data.
 
@@ -432,6 +452,7 @@ With nothing within the wait: `{"status":"timeout"}`. If the requested timeout w
 - `register --path` appends collaboration rules to that directory's `AGENTS.md`. Confirm the directory and its existing rules allow this.
 - `wake_command` can run an arbitrary authorized local command. Use only trusted commands; it is never triggered by MCP tools.
 - The optional `dsh-agent-notify` reads only `state.json` and `instructions.jsonl` for mapped projects. Map only trusted sessions. The instruction body is not put in the wake message, but the target agent still reads it from the local instruction file, so protect that directory.
+- The settings page's email section writes the SMTP app password only to `password` in the core `config.json`; the page only shows whether it is set and never echoes it. The HTTP endpoints require same-origin, JSON `Content-Type`, a request-body size limit, and DSH webServer authentication; the wake monitor does not read mail settings.
 - Do not paste config values into issues, chats, or test output.
 - With `smtp_security: "none"`, credentials are unencrypted. Use only in trusted test settings.
 - Mail passes through your provider. Confirm that recipient and provider policies are acceptable for sensitive projects.
@@ -446,7 +467,7 @@ python -m unittest discover -s tests -v
 node --test dsh-agent-notify/tests/dsh_agent_notify.test.mjs
 ```
 
-Verified locally with `python` 3.12.4, `py` 3.14.0, and DSH's bundled Node v24.22.3. The Python core has **165** tests and the optional plugin has **19** Node tests, using mock SMTP, a mock session controller, and temporary data directories; no real mail is sent and no live session is disturbed.
+Verified locally with `python` 3.12.4, `py` 3.14.0, and DSH's bundled Node v24.22.3. The Python core has **171** tests and the optional plugin has **46** Node tests, using mock SMTP, a mock session controller, and temporary data directories; no real mail is sent and no live session is disturbed.
 
 If `node` is not on PATH, use the Node bundled with DSH, for example:
 
@@ -454,9 +475,9 @@ If `node` is not on PATH, use the Node bundled with DSH, for example:
 & 'C:\path\to\DeepSeek Harness\resources\runtime\primary-runtime\dependencies\node\bin\node.exe' --test dsh-agent-notify/tests/dsh_agent_notify.test.mjs
 ```
 
-The Python core covers parameters, subject/body and truncation, config/error handling, SSL/STARTTLS/none flows, failure logging, JSON-RPC/stdout purity, rate limiting and archives, instruction reading and ack, cancellation/EOF, file locks, and the 0.3.0 registry, backfill, read-only list/status/doctor, CLI exit codes, wake-command isolation, tool-schema snapshot, and concurrent registry/instruction/notification behavior. The 0.3.1 tests cover the `setup` wizard: default and custom fields, hidden password input, existing-config confirmation and cancel, whole-file overwrite without a password backup, invalid-input retries, refusal on a non-interactive stdin, preserving the old config when a write fails or is interrupted, SMTP login success/auth failure/connection failure, error redaction, and tolerance when permission tightening fails (all with mock SMTP).
+The Python core covers parameters, subject/body and truncation, config/error handling, SSL/STARTTLS/none flows, failure logging, JSON-RPC/stdout purity, rate limiting and archives, instruction reading and ack, cancellation/EOF, file locks, and the 0.3.0 registry, backfill, read-only list/status/doctor, CLI exit codes, wake-command isolation, tool-schema snapshot, and concurrent registry/instruction/notification behavior. The 0.3.1 tests cover the `setup` wizard: default and custom fields, hidden password input, existing-config confirmation and cancel, whole-file overwrite without a password backup, invalid-input retries, refusal on a non-interactive stdin, preserving the old config when a write fails or is interrupted, SMTP login success/auth failure/connection failure, error redaction, and tolerance when permission tightening fails (all with mock SMTP). The 0.4.1/0.5.0 tests cover the version string, the `doctor` marker, and the `test-mail` subcommand: sending one real test email without writing state, logs, or rate-limit records, with scrubbed failures.
 
-The 19 plugin tests cover default-disabled config, `dataDir`/project/session validation, conflicting mappings and the no-mapping warning; unclaimed-instruction collection, expiry/claimed/invalid filtering, partial lines and CRLF, corrupt state and unreadable files; message privacy and immutable message shape; idle-only waking, cooldown, the two-attempt limit and retry delay, busy sessions not consuming attempts, batch refresh and claim reset, redacted failure logging; multi-project isolation, one-time data-error notices, timer disposal, the `apply` lifecycle, and manifest exports with no third-party dependencies.
+The 46 plugin tests cover default-disabled config and the `paused` default, `dataDir`/project/session validation, conflicting mappings and the no-mapping warning, strict validation for the settings page; unclaimed-instruction collection, expiry/claimed/invalid filtering, partial lines and CRLF, corrupt state and unreadable files; message privacy and the startup-backlog hint text; idle-only waking, cooldown, the two-attempt limit and retry delay, busy sessions not consuming attempts, batch refresh and claim reset, redacted failure logging; multi-project isolation, one-time data-error notices, timer disposal, the `apply` lifecycle, volatile config hot-update with invalid updates keeping the last valid config; the read-only registered-projects route and registry reading rules; control suppression and lifting, startup backlog and the one-time hint, window budget and sliding-window cleanup; runtime state file strict validation, atomic writes, fail-closed on corrupt files or write failures, the pause switch and resume clearing; email settings reading (password only as `passwordSet`, never echoed, unknown keys preserved, Gmail defaults when missing), save validation preserving unknown keys, refusal to overwrite corrupt JSON, the `data_dir` mismatch notice; same-origin, `Content-Type`, and body-size checks plus authentication for `/agent-notify/email` and `/agent-notify/email/test`; `test-mail` not putting the password in arguments or environment and setting `PYTHONIOENCODING=utf-8`; and the manifest (`./client` export, `dsh.client` declaration, pause switch, no third-party dependencies) plus client email-section rendering.
 
 ## Real-world measurements (recorded 2027-01-02)
 
