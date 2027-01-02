@@ -2,6 +2,25 @@
 
 本项目采用语义化版本号。以下记录从 0.1.0 开始。
 
+## [0.10.0] - 2027-01-02
+
+### 变更
+
+- 核心读取指令改为整文件扫描：不再依赖字节偏移，每次扫描完整解析 `instructions.jsonl`，按指令 ID 跳过已领取的指令（`consumed_ids`、`pending`），因此重写插入新指令、同长度改写、删除已消费行、文件变短都不会丢指令或误报坏行；0.9.1 的重写/回退/变短告警随之移除。长轮询期间在内存中缓存文件内容指纹（SHA-256），文件未变时跳过重复解析与重复告警。
+- `state.json` 升级为 v2：删除 `instructions_offset`、`instructions_prefix_sha256`、`seen_ids`；新增 `instructions_scan_version`（值为 `2`）、`consumed_expires`（已消费 ID 的到期时间映射，与 `consumed_ids` 成对出现）、`warned_bad_lines`（已告警坏行的内容哈希列表，最多 200 条）。v2 状态下 `consumed_ids` 或 `warned_bad_lines` 出现重复项按状态损坏报错且不修改 state 文件；未知字段忽略。
+- 已消费记录按过期时间淘汰：`consumed_ids` 只保留尚未过期的指令 ID，去掉 1000 条上限；扫描时先把已消费 ID 的到期时间延长到同 ID 行中最晚的 `expires_at`，再剪枝，保证被剪掉的 ID 对应的所有行都已过期。控制指令（`stop` / `wait_user`）过期被剪枝后不再计入 `consumed_ids`，唤醒插件随之不再把它算作控制抑制。
+- 旧状态升级：读到 v1 `state.json`（有 `instructions_offset` / `seen_ids`）时迁移为 v2，把 `seen_ids` 与旧 `consumed_ids` 合并进 `consumed_ids`（排除当前 `pending`、去掉已过期项），`pending` 保留；迁移时读取指令文件失败则报错且不修改 state 文件。旧状态中的已领取指令不会重复送达。
+- 告警变化：过期指令、重复 ID 静默跳过不再写警告；坏行（坏 JSON、坏 UTF-8、字段非法）按去行尾 `\r` 后的原始字节哈希只告警一次，CRLF/LF 同内容视为同一行；半行仍安全忽略，不写 state。
+- `pending` 过期后 ack 行为变化：pending 已过期或已被淘汰时，带该 `ack_id` 调用返回参数错误（0.9.1 为幂等返回 timeout）；未过期的已消费 ID 重复确认仍幂等接受。
+- 核心版本升为 `0.10.0`；伴随插件 `dsh-muse-dispatch` 未改代码、不升版，保持 `0.9.0`（其只读状态读取已兼容 v2 字段）。
+- 已知限制：`instructions.jsonl` 无限增长本轮未处理；长轮询每轮读取全量文件并计算 SHA-256，文件很大时仍有开销。
+- `README.md`、`README.en.md`、`dsh-muse-dispatch/README.md` 同步当前版本、状态字段、指令文件读取说明、测试数与 v0.10.0 验收记录。
+
+### 测试与验收
+
+- Python 测试从 198 项增至 213 项通过（版本断言更新为 0.10.0；9 项旧回退测试改写为等价的新语义测试；新增单测覆盖 v2 状态校验、过期淘汰、升级迁移、坏行哈希、长轮询指纹等）；新增属性测试 `tests/test_scan_property.py` 3 项通过（30 个随机种子×60 步的扫描等价模型、20 个种子的布局无关性、20 个种子的迁移模型，共 6.578 秒）。Node 插件测试 62 项通过（新增 1 项 v2 state 读取与控制抑制测试，插件代码未变）。
+- 隔离验收（临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG`、临时登记项目，未触碰真实数据与真实 state）：1) 新项目写入 i-1 送达、ack 同时返回 i-2，state 为 v2 六键；2) 文件头插入新指令送达一次，对已消费行同长度改写不重送且 state 字节不变，删掉已消费行不重送，再追加新指令正常送达；3) 手写 v1 状态（offset+匹配哈希）升级后前缀并入 `consumed_ids` 不重送、送达新指令并记「状态文件已升级」；4) v1 哈希不匹配时不并入前缀、未过期未领取指令送达；5) 过期指令（3 秒后过期）ack 后等 4 秒再扫描，`consumed_ids` 与 `consumed_expires` 已清空；6) 坏行多次扫描只告警一次；7) Node 62 项通过，真实数据目录未被验收脚本修改。临时目录已清理。
+
 ## [0.9.1] - 2027-01-02
 
 ### 变更

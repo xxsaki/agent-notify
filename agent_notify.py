@@ -29,7 +29,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.9.1"
+__version__ = "0.10.0"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"
@@ -55,7 +55,8 @@ WAIT_DEFAULT_SECONDS = 20
 WAIT_MAX_SECONDS = 600
 STATE_LOCK_TIMEOUT_SECONDS = 5.0
 RATE_LIMIT_WINDOW_SECONDS = 300
-MAX_TRACKED_IDS = 1000
+INSTRUCTIONS_STATE_VERSION = 2
+MAX_WARNED_BAD_LINES = 200
 MAX_INSTRUCTION_CHARS = 4000
 MIN_EXPIRES_HOURS = 1
 MAX_EXPIRES_HOURS = 8760
@@ -654,12 +655,12 @@ def _now_aware(value: Any = None) -> dt.datetime:
 
 def _default_state() -> dict[str, Any]:
     return {
-        "instructions_offset": 0,
-        "instructions_prefix_sha256": None,
+        "instructions_scan_version": INSTRUCTIONS_STATE_VERSION,
         "consumed_ids": [],
-        "seen_ids": [],
+        "consumed_expires": {},
         "pending": None,
         "rate_limits": {},
+        "warned_bad_lines": [],
     }
 
 
@@ -755,19 +756,17 @@ def _validate_pending(
     return instruction, None
 
 
-def _read_state(path: Path) -> dict[str, Any]:
-    if not path.exists():
-        return _default_state()
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return _default_state()
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        raise _corrupt_state(path) from None
-    if not isinstance(raw, dict):
-        raise _corrupt_state(path)
-
-    state = _default_state()
+def _read_legacy_state(raw: dict[str, Any], path: Path) -> dict[str, Any]:
+    """校验 v1 状态并原样保留旧字段（不在此处迁移；notify 写回时仍是 v1 形态）。"""
+    state: dict[str, Any] = {
+        "instructions_scan_version": 1,
+        "instructions_offset": 0,
+        "instructions_prefix_sha256": None,
+        "consumed_ids": [],
+        "seen_ids": [],
+        "pending": None,
+        "rate_limits": {},
+    }
     offset = raw.get("instructions_offset", 0)
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise _corrupt_state(path)
@@ -816,6 +815,88 @@ def _read_state(path: Path) -> dict[str, Any]:
             item["notification_id"] = notification_id
         cleaned[key] = item
     state["rate_limits"] = cleaned
+    return state
+
+
+def _is_sha256_hex(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
+
+
+def _read_state(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return _default_state()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return _default_state()
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        raise _corrupt_state(path) from None
+    if not isinstance(raw, dict):
+        raise _corrupt_state(path)
+    version = raw.get("instructions_scan_version", 1)
+    if isinstance(version, bool) or version not in (1, INSTRUCTIONS_STATE_VERSION):
+        raise _corrupt_state(path)
+    if version == 1:
+        return _read_legacy_state(raw, path)
+
+    state = _default_state()
+    consumed = raw.get("consumed_ids")
+    if not isinstance(consumed, list) or any(
+        not isinstance(item, str) for item in consumed
+    ):
+        raise _corrupt_state(path)
+    if len(set(consumed)) != len(consumed):
+        raise _corrupt_state(path)
+    state["consumed_ids"] = list(consumed)
+
+    expires_raw = raw.get("consumed_expires")
+    if not isinstance(expires_raw, dict) or set(expires_raw) != set(consumed):
+        raise _corrupt_state(path)
+    expires: dict[str, str] = {}
+    for key, value in expires_raw.items():
+        if not isinstance(key, str) or _parse_iso_aware(value) is None:
+            raise _corrupt_state(path)
+        expires[key] = value
+    state["consumed_expires"] = expires
+
+    pending = raw.get("pending")
+    if pending is not None:
+        _, error = _validate_pending(pending)
+        if error is not None:
+            raise _corrupt_state(path)
+        state["pending"] = pending
+
+    rate_limits = raw.get("rate_limits", {})
+    if not isinstance(rate_limits, dict):
+        raise _corrupt_state(path)
+    cleaned: dict[str, dict[str, Any]] = {}
+    for key, entry in rate_limits.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            raise _corrupt_state(path)
+        at = entry.get("at")
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            raise _corrupt_state(path)
+        notification_id = entry.get("notification_id")
+        if notification_id is not None and not isinstance(notification_id, str):
+            raise _corrupt_state(path)
+        item: dict[str, Any] = {"at": float(at)}
+        if notification_id is not None:
+            item["notification_id"] = notification_id
+        cleaned[key] = item
+    state["rate_limits"] = cleaned
+
+    warned = raw.get("warned_bad_lines", [])
+    if not isinstance(warned, list) or any(
+        not _is_sha256_hex(item) for item in warned
+    ):
+        raise _corrupt_state(path)
+    if len(set(warned)) != len(warned):
+        raise _corrupt_state(path)
+    state["warned_bad_lines"] = list(warned)
     return state
 
 
@@ -1021,133 +1102,244 @@ def _instruction_log_lines(instruction: Mapping[str, Any]) -> list[str]:
     return lines
 
 
-def _append_id(ids: list[str], value: str) -> None:
-    if value not in ids:
-        ids.append(value)
-        if len(ids) > MAX_TRACKED_IDS:
-            del ids[: -MAX_TRACKED_IDS]
+def _consume_instruction(
+    state: dict[str, Any], ident: str, expires_at: dt.datetime
+) -> None:
+    """把 ID 记入已消费；到期时间只延长不缩短。"""
+    expires = state["consumed_expires"]
+    if ident not in state["consumed_ids"]:
+        state["consumed_ids"].append(ident)
+        expires[ident] = expires_at.isoformat()
+        return
+    current = _parse_iso_aware(expires.get(ident))
+    if current is None or expires_at > current:
+        expires[ident] = expires_at.isoformat()
 
 
-def _prefix_sha256(raw: bytes, length: int) -> str:
-    return hashlib.sha256(raw[:length]).hexdigest()
+def _consumed_expiry(state: Mapping[str, Any], ident: str) -> dt.datetime | None:
+    return _parse_iso_aware(state["consumed_expires"].get(ident))
 
 
-def _rewind_warning(reason: str) -> str:
-    if reason == "shrink":
-        return "指令文件变短，已从头重读（已见/已确认指令不会重复送达）。"
-    if reason == "legacy":
-        return "状态缺少指令前缀校验信息，已从头重新扫描一次以建立校验（已见/已确认指令不会重复送达）。"
-    return "指令文件已被重写（已读位置之前的内容发生变化），已从头重新扫描（已见/已确认指令不会重复送达）。"
+def _prune_consumed(state: dict[str, Any], now: dt.datetime) -> bool:
+    """按到期时间淘汰已消费 ID（不设数量上限）；返回状态是否有变化。"""
+    expires = state["consumed_expires"]
+    keep: list[str] = []
+    for ident in state["consumed_ids"]:
+        expiry = _parse_iso_aware(expires.get(ident))
+        if expiry is not None and expiry > now:
+            keep.append(ident)
+    if len(keep) == len(state["consumed_ids"]):
+        return False
+    state["consumed_ids"] = keep
+    state["consumed_expires"] = {ident: expires[ident] for ident in keep}
+    return True
 
 
-def _scan_instructions(
-    project_dir: Path, state: dict[str, Any], now: dt.datetime
-) -> tuple[dict[str, Any] | None, list[tuple[str, list[str]]], bool]:
-    logs: list[tuple[str, list[str]]] = []
+def _parse_instruction_lines(raw_file: bytes) -> list[dict[str, Any]]:
+    """解析到最后一个换行符为止的完整行（半行留待补齐）。
+
+    每条记录：start/end（字节偏移，end 含行尾换行符）、instruction（合法指令或 None）、
+    error（坏行原因）、raw（去掉行尾 \\r 后的原始字节，用于坏行告警去重）。
+    空行（含仅 \\r）忽略。
+    """
+    last_newline = raw_file.rfind(b"\n")
+    if last_newline < 0:
+        return []
+    complete = raw_file[: last_newline + 1]
+    records: list[dict[str, Any]] = []
+    cursor = 0
+    while cursor < len(complete):
+        newline = complete.find(b"\n", cursor)
+        start = cursor
+        raw = complete[start:newline]
+        cursor = newline + 1
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+        if not raw:
+            continue
+        instruction: dict[str, Any] | None = None
+        error: str | None = None
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            error = "无法按 UTF-8 解码"
+        else:
+            try:
+                data = json.loads(text)
+            except (json.JSONDecodeError, ValueError):
+                error = "不是有效 JSON"
+            else:
+                instruction, error = _validate_instruction_data(data)
+                if instruction is None:
+                    error = error or "内容无效"
+        records.append(
+            {
+                "start": start,
+                "end": cursor,
+                "instruction": instruction,
+                "error": error,
+                "raw": raw,
+            }
+        )
+    return records
+
+
+def _instruction_expires_by_id(
+    records: list[dict[str, Any]],
+) -> dict[str, dt.datetime]:
+    expires_by_id: dict[str, dt.datetime] = {}
+    for record in records:
+        instruction = record["instruction"]
+        if instruction is None:
+            continue
+        ident = instruction["id"]
+        expires_at = instruction["expires_at"]
+        current = expires_by_id.get(ident)
+        if current is None or expires_at > current:
+            expires_by_id[ident] = expires_at
+    return expires_by_id
+
+
+def _read_instruction_file(project_dir: Path) -> bytes:
     path = project_dir / "instructions.jsonl"
     try:
-        raw_file = path.read_bytes()
+        return path.read_bytes()
     except FileNotFoundError:
-        return None, logs, False
+        return b""
     except OSError as exc:
         detail = exc.strerror or type(exc).__name__
         raise ToolError(f"无法读取指令文件：{detail}。") from None
 
-    size = len(raw_file)
-    offset = state["instructions_offset"]
-    stored_hash = state.get("instructions_prefix_sha256")
+
+def _migrate_legacy_state(
+    project_dir: Path, legacy_state: dict[str, Any], now: dt.datetime
+) -> tuple[dict[str, Any], list[tuple[str, list[str]]]]:
+    """v1 → v2：旧 offset 前缀（仅哈希匹配时）∪ seen_ids ∪ consumed_ids 并入已消费。"""
+    raw_file = _read_instruction_file(project_dir)
+    records = _parse_instruction_lines(raw_file)
+    expires_by_id = _instruction_expires_by_id(records)
+    fallback_expiry = now + dt.timedelta(hours=24)
+    pending = legacy_state.get("pending")
+    pending_id: str | None = None
+    if isinstance(pending, dict) and isinstance(pending.get("id"), str):
+        pending_id = pending["id"]
+
+    merged: list[str] = []
+    expires: dict[str, str] = {}
+    skipped_pending = False
+
+    def merge(ident: str, expiry: dt.datetime) -> None:
+        nonlocal skipped_pending
+        if ident == pending_id:
+            skipped_pending = True
+            return
+        if expiry <= now:
+            return
+        current = _parse_iso_aware(expires.get(ident))
+        if ident in expires:
+            if current is None or expiry > current:
+                expires[ident] = expiry.isoformat()
+            return
+        merged.append(ident)
+        expires[ident] = expiry.isoformat()
+
+    offset = legacy_state.get("instructions_offset", 0)
+    stored_hash = legacy_state.get("instructions_prefix_sha256")
+    if offset > 0 and isinstance(stored_hash, str):
+        if hashlib.sha256(raw_file[:offset]).hexdigest() == stored_hash:
+            for record in records:
+                if record["end"] > offset:
+                    break
+                instruction = record["instruction"]
+                if instruction is None:
+                    continue
+                merge(instruction["id"], instruction["expires_at"])
+
+    for ident in legacy_state.get("consumed_ids", []):
+        merge(ident, expires_by_id.get(ident, fallback_expiry))
+    for ident in legacy_state.get("seen_ids", []):
+        merge(ident, expires_by_id.get(ident, fallback_expiry))
+
+    state = _default_state()
+    state["consumed_ids"] = merged
+    state["consumed_expires"] = expires
+    state["pending"] = legacy_state.get("pending")
+    state["rate_limits"] = legacy_state.get("rate_limits", {})
+    note = f"状态文件已升级到整文件扫描（v2）：并入 {len(merged)} 条已消费记录。"
+    if skipped_pending:
+        note += "当前 pending 指令不计入已消费，待 ack 或过期后再记入。"
+    return state, [("状态升级", [note])]
+
+
+def _scan_instructions(
+    project_dir: Path,
+    state: dict[str, Any],
+    now: dt.datetime,
+    *,
+    skip_fingerprint: str | None = None,
+) -> tuple[dict[str, Any] | None, list[tuple[str, list[str]]], bool, str | None]:
+    logs: list[tuple[str, list[str]]] = []
+    raw_file = _read_instruction_file(project_dir)
+    fingerprint = hashlib.sha256(raw_file).hexdigest()
+    if fingerprint == skip_fingerprint:
+        return None, logs, _prune_consumed(state, now), fingerprint
+
+    records = _parse_instruction_lines(raw_file)
     dirty = False
-    rewound = False
-    reason: str | None = None
-    if size < offset:
-        reason = "shrink"
-    elif offset > 0:
-        if stored_hash is None:
-            reason = "legacy"
-        elif _prefix_sha256(raw_file, offset) != stored_hash:
-            reason = "rewrite"
-    if reason is not None:
-        rewound = True
-        offset = 0
-        state["instructions_offset"] = 0
-        state["instructions_prefix_sha256"] = None
+
+    warned = state["warned_bad_lines"]
+    warned_set = set(warned)
+    for record in records:
+        if record["instruction"] is not None:
+            continue
+        digest = hashlib.sha256(record["raw"]).hexdigest()
+        if digest in warned_set:
+            continue
+        logs.append(
+            ("警告", [f"坏行（字节偏移 {record['start']}）：{record['error']}，已跳过。"])
+        )
+        warned.append(digest)
+        warned_set.add(digest)
         dirty = True
-        logs.append(("警告", [_rewind_warning(reason)]))
-    prior_ids = set(state["seen_ids"]) | set(state["consumed_ids"])
+    if len(warned) > MAX_WARNED_BAD_LINES:
+        del warned[: -MAX_WARNED_BAD_LINES]
 
-    if size == offset:
-        new_hash = _prefix_sha256(raw_file, offset)
-        if dirty or state.get("instructions_prefix_sha256") != new_hash:
-            state["instructions_prefix_sha256"] = new_hash
-            dirty = True
-        return None, logs, dirty
-
-    chunk = raw_file[offset:]
-    last_newline = chunk.rfind(b"\n")
-    if last_newline < 0:
-        return None, logs, dirty
-    complete = chunk[: last_newline + 1]
-    cursor = 0
-    while cursor < len(complete):
-        newline = complete.find(b"\n", cursor)
-        raw = complete[cursor:newline]
-        if raw.endswith(b"\r"):
-            raw = raw[:-1]
-        cursor = newline + 1
-        if not raw:
-            dirty = True
+    consumed_set = set(state["consumed_ids"])
+    for record in records:
+        instruction = record["instruction"]
+        if instruction is None:
             continue
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            logs.append(
-                ("警告", [f"坏行（字节偏移 {offset + cursor}）：无法按 UTF-8 解码，已跳过。"])
-            )
-            dirty = True
-            continue
-        try:
-            data = json.loads(text)
-        except (json.JSONDecodeError, ValueError):
-            logs.append(
-                ("警告", [f"坏行（字节偏移 {offset + cursor}）：不是有效 JSON，已跳过。"])
-            )
-            dirty = True
-            continue
-        instruction, error = _validate_instruction_data(data)
-        if error is not None:
-            logs.append(
-                ("警告", [f"坏行（字节偏移 {offset + cursor}）：{error}，已跳过。"])
-            )
-            dirty = True
-            continue
-
         ident = instruction["id"]
-        if ident in state["seen_ids"] or ident in state["consumed_ids"]:
-            if not (rewound and ident in prior_ids):
-                logs.append(("警告", [f"重复指令 id：{ident}，已忽略。"]))
-            dirty = True
+        if ident in consumed_set:
+            current = _parse_iso_aware(state["consumed_expires"].get(ident))
+            if current is None or instruction["expires_at"] > current:
+                state["consumed_expires"][ident] = instruction["expires_at"].isoformat()
+                dirty = True
+    if _prune_consumed(state, now):
+        dirty = True
+    consumed_set = set(state["consumed_ids"])
+
+    pending = state.get("pending")
+    pending_id = pending.get("id") if isinstance(pending, dict) else None
+    for record in records:
+        instruction = record["instruction"]
+        if instruction is None:
             continue
-        _append_id(state["seen_ids"], ident)
+        ident = instruction["id"]
+        if ident in consumed_set:
+            continue
+        if pending_id is not None and ident == pending_id:
+            continue
         if now >= instruction["expires_at"]:
-            logs.append(("警告", [f"指令已过期：{ident}，已跳过。"]))
-            dirty = True
             continue
         if instruction["type"] == "instruction":
             state["pending"] = _pending_from_instruction(instruction)
-            state["instructions_offset"] = offset + cursor
-            state["instructions_prefix_sha256"] = _prefix_sha256(raw_file, offset + cursor)
             logs.append(("指令送达", _instruction_log_lines(instruction)))
-            return instruction, logs, True
-
-        _append_id(state["consumed_ids"], ident)
-        state["instructions_offset"] = offset + cursor
-        state["instructions_prefix_sha256"] = _prefix_sha256(raw_file, offset + cursor)
+            return instruction, logs, True, fingerprint
+        _consume_instruction(state, ident, instruction["expires_at"])
         logs.append(("指令送达", _instruction_log_lines(instruction)))
-        return instruction, logs, True
-
-    state["instructions_offset"] = offset + len(complete)
-    state["instructions_prefix_sha256"] = _prefix_sha256(raw_file, offset + len(complete))
-    return None, logs, True
+        return instruction, logs, True, fingerprint
+    return None, logs, dirty, fingerprint
 
 
 def _validate_wait_arguments(
@@ -1700,7 +1892,7 @@ def _project_stats(
         raise ToolError(f"项目数据目录缺失：{directory}。")
     state_path = directory / "state.json"
     state = _read_state(state_path)
-    seen = set(state["seen_ids"]) | set(state["consumed_ids"])
+    seen = set(state.get("seen_ids", [])) | set(state["consumed_ids"])
     pending = state["pending"]
     pending_ids: list[str] = []
     if isinstance(pending, dict) and isinstance(pending.get("id"), str):
@@ -2036,6 +2228,7 @@ def execute_wait_instruction(
 
         deadline = time.monotonic() + timeout
         ack_handled = False
+        last_fingerprint: str | None = None
         while True:
             if cancel_event.is_set() or shutdown_event.is_set():
                 return None
@@ -2050,6 +2243,14 @@ def execute_wait_instruction(
                     return None
                 state = _read_state(project_dir / "state.json")
 
+                if state.get("instructions_scan_version", 1) != INSTRUCTIONS_STATE_VERSION:
+                    state, migration_logs = _migrate_legacy_state(
+                        project_dir, state, now_value
+                    )
+                    logs.extend(migration_logs)
+                    dirty = True
+                    last_fingerprint = None
+
                 pending_raw = state.get("pending")
                 if pending_raw is not None:
                     pending_inst, error = _validate_pending(pending_raw)
@@ -2057,15 +2258,18 @@ def execute_wait_instruction(
                         raise _corrupt_state(project_dir / "state.json")
                     if now_value >= pending_inst["expires_at"]:
                         state["pending"] = None
-                        _append_id(state["consumed_ids"], pending_inst["id"])
+                        _consume_instruction(
+                            state, pending_inst["id"], pending_inst["expires_at"]
+                        )
+                        _prune_consumed(state, now_value)
                         logs.append(
                             (
                                 "警告",
                                 [f"待确认指令已过期，已丢弃：{pending_inst['id']}。"],
                             )
                         )
-                        pending_raw = None
                         dirty = True
+                        last_fingerprint = None
 
                 if not ack_handled:
                     ack_handled = True
@@ -2077,15 +2281,21 @@ def execute_wait_instruction(
                                 raise _corrupt_state(project_dir / "state.json")
                             if ack_id == pending_inst["id"]:
                                 state["pending"] = None
-                                _append_id(state["consumed_ids"], ack_id)
+                                _consume_instruction(
+                                    state, ack_id, pending_inst["expires_at"]
+                                )
                                 logs.append(("指令确认", [f"ack：{ack_id}"]))
                                 dirty = True
+                                last_fingerprint = None
                             else:
                                 raise ToolError(
                                     "参数错误：ack_id 与当前待确认指令不匹配，"
                                     "本次未确认任何指令。"
                                 )
-                        elif ack_id in state["consumed_ids"]:
+                        elif ack_id in state["consumed_ids"] and (
+                            (expiry := _consumed_expiry(state, ack_id)) is not None
+                            and expiry > now_value
+                        ):
                             logs.append(("指令确认", [f"ack：{ack_id}（幂等）"]))
                         else:
                             raise ToolError(
@@ -2099,9 +2309,13 @@ def execute_wait_instruction(
                         raise _corrupt_state(project_dir / "state.json")
                     result_instruction = pending_inst
                 else:
-                    instruction, scan_logs, scan_dirty = _scan_instructions(
-                        project_dir, state, now_value
+                    instruction, scan_logs, scan_dirty, fingerprint = _scan_instructions(
+                        project_dir,
+                        state,
+                        now_value,
+                        skip_fingerprint=last_fingerprint,
                     )
+                    last_fingerprint = fingerprint
                     logs.extend(scan_logs)
                     dirty = dirty or scan_dirty
                     result_instruction = instruction
@@ -2124,6 +2338,7 @@ def execute_wait_instruction(
             if remaining <= 0:
                 return _timeout_result_text(clamped)
             cancel_event.wait(min(remaining, 1.0))
+
     finally:
         if waiter_lock is not None:
             waiter_lock.release()

@@ -1,4 +1,4 @@
-"""Agent Notify v0.9.1 的单元测试、CLI 与协议集成测试。
+"""Agent Notify v0.10.0 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -102,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.9.1")
+        self.assertEqual(an.__version__, "0.10.0")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -1000,7 +1000,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.9.1"}
+        result["serverInfo"], {"name": "agent-notify", "version": "0.10.0"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1264,7 +1264,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.9.1")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.10.0")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -1679,14 +1679,57 @@ class WaitInstructionTests(TemporaryProjectMixin):
         )
         self.rewrite_raw(payload)
 
-    def assert_state_hash_matches(self) -> None:
+    def line_bytes(self, item: object) -> bytes:
+        return (json.dumps(item, ensure_ascii=False) + "\n").encode("utf-8")
+
+    def log_text(self) -> str:
+        path = self.project_dir / "log.md"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def assert_state_v2_shape(self) -> dict[str, object]:
         state = self.read_state()
-        data = self.instructions.read_bytes()
-        offset = state["instructions_offset"]
-        self.assertIsInstance(offset, int)
         self.assertEqual(
-            state["instructions_prefix_sha256"],
-            hashlib.sha256(data[:offset]).hexdigest(),
+            set(state),
+            {
+                "instructions_scan_version",
+                "consumed_ids",
+                "consumed_expires",
+                "pending",
+                "rate_limits",
+                "warned_bad_lines",
+            },
+        )
+        self.assertEqual(state["instructions_scan_version"], 2)
+        self.assertEqual(set(state["consumed_expires"]), set(state["consumed_ids"]))
+        for ident in state["consumed_ids"]:
+            self.assertIsNotNone(an._parse_iso_aware(state["consumed_expires"][ident]))
+        for item in state["warned_bad_lines"]:
+            self.assertEqual(len(item), 64)
+        pending = state["pending"]
+        if pending is not None:
+            self.assertNotIn(pending["id"], state["consumed_ids"])
+        return state
+
+    def legacy_state(
+        self,
+        *,
+        offset: int = 0,
+        prefix_hash: str | None = None,
+        consumed_ids: list[str] | None = None,
+        seen_ids: list[str] | None = None,
+        pending: dict[str, object] | None = None,
+    ) -> None:
+        payload = {
+            "instructions_offset": offset,
+            "instructions_prefix_sha256": prefix_hash,
+            "consumed_ids": consumed_ids or [],
+            "seen_ids": seen_ids or [],
+            "pending": pending,
+            "rate_limits": {},
+        }
+        (self.project_dir / "state.json").write_text(
+            json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8",
         )
 
     def wait(self, **overrides: object) -> str | None:
@@ -1760,7 +1803,7 @@ class WaitInstructionTests(TemporaryProjectMixin):
         self.assertEqual(payload["type"], "instruction")
         self.assertEqual(payload["text"], "请继续")
 
-    def test_incremental_offset_ack_and_no_duplicate_delivery(self) -> None:
+    def test_incremental_delivery_ack_and_no_duplicate_delivery(self) -> None:
         self.append_instruction(self.instruction("i-1"))
         first = json.loads(self.wait())
         self.assertEqual(first["id"], "i-1")
@@ -1773,13 +1816,31 @@ class WaitInstructionTests(TemporaryProjectMixin):
         self.append_instruction(self.instruction("i-3", text="第三条"))
         fourth = json.loads(self.wait())
         self.assertEqual(fourth["id"], "i-3")
-        state = self.read_state()
+        state = self.assert_state_v2_shape()
         self.assertIn("i-1", state["consumed_ids"])
         self.assertIn("i-2", state["consumed_ids"])
         self.assertEqual(state["pending"]["id"], "i-3")
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        self.assertEqual(
+            state["consumed_expires"]["i-1"],
+            (FIXED_TIME + dt.timedelta(hours=24)).isoformat(),
+        )
+        content = self.log_text()
         self.assertEqual(content.count("指令送达"), 3)
         self.assertIn("指令确认", content)
+
+    def test_state_is_v2_after_first_delivery(self) -> None:
+        self.append_instruction(self.instruction("i-1", text="第一条"))
+        self.assertEqual(json.loads(self.wait())["id"], "i-1")
+        self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
+        state = self.assert_state_v2_shape()
+        self.assertEqual(state["consumed_ids"], ["i-1"])
+        self.assertEqual(
+            state["consumed_expires"],
+            {"i-1": (FIXED_TIME + dt.timedelta(hours=24)).isoformat()},
+        )
+        raw = json.loads((self.project_dir / "state.json").read_text(encoding="utf-8"))
+        for legacy in ("instructions_offset", "instructions_prefix_sha256", "seen_ids"):
+            self.assertNotIn(legacy, raw)
 
     def test_bad_lines_are_warned_and_skipped(self) -> None:
         self.append_raw(b"\xff\n{bad\n")
@@ -1787,23 +1848,78 @@ class WaitInstructionTests(TemporaryProjectMixin):
         self.append_instruction(self.instruction("i-1", text="好行"))
         payload = json.loads(self.wait())
         self.assertEqual(payload["id"], "i-1")
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        content = self.log_text()
         self.assertIn("UTF-8", content)
         self.assertIn("不是有效 JSON", content)
         self.assertIn("id 必须是非空字符串", content)
         self.assertEqual(self.read_state()["pending"]["id"], "i-1")
+        state = self.assert_state_v2_shape()
+        self.assertEqual(len(state["warned_bad_lines"]), 3)
 
-    def test_duplicate_id_is_ignored(self) -> None:
+    def test_bad_line_warned_once_across_rescans(self) -> None:
+        self.append_raw(b"{bad\n")
+        self.append_instruction(self.instruction("i-1", text="好行"))
+        self.assertEqual(json.loads(self.wait())["id"], "i-1")
+        self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
+        self.assertEqual(self.log_text().count("坏行（字节偏移 0）"), 1)
+        self.assertEqual(len(self.read_state()["warned_bad_lines"]), 1)
+        self.rewrite_raw(
+            b"{bad\n" + self.line_bytes(self.instruction("i-2", text="新"))
+        )
+        self.assertEqual(json.loads(self.wait())["id"], "i-2")
+        self.assertEqual(self.log_text().count("坏行（字节偏移 0）"), 1)
+        self.assert_state_v2_shape()
+
+    def test_bad_line_crlf_and_lf_same_content_warned_once(self) -> None:
+        self.append_raw(b"{bad\r\n")
+        self.assertEqual(self.wait(), '{"status":"timeout"}')
+        state = self.assert_state_v2_shape()
+        expected = hashlib.sha256(b"{bad").hexdigest()
+        self.assertEqual(state["warned_bad_lines"], [expected])
+        self.assertEqual(self.log_text().count("坏行（字节偏移 0）"), 1)
+        self.rewrite_raw(b"{bad\n")
+        self.assertEqual(self.wait(), '{"status":"timeout"}')
+        self.assertEqual(self.log_text().count("坏行（字节偏移 0）"), 1)
+        self.assertEqual(self.read_state()["warned_bad_lines"], [expected])
+
+    def test_warned_bad_lines_capped_at_200(self) -> None:
+        self.append_raw(b"".join(b"bad-%d\n" % n for n in range(205)))
+        self.assertEqual(self.wait(), '{"status":"timeout"}')
+        state = self.assert_state_v2_shape()
+        warned = state["warned_bad_lines"]
+        self.assertEqual(len(warned), 200)
+        self.assertEqual(
+            warned,
+            [hashlib.sha256(b"bad-%d" % n).hexdigest() for n in range(5, 205)],
+        )
+        self.assertEqual(self.log_text().count("坏行（字节偏移"), 205)
+
+    def test_duplicate_id_is_not_delivered_again(self) -> None:
         self.append_instruction(self.instruction("i-1", text="第一次"))
         self.assertEqual(json.loads(self.wait())["id"], "i-1")
         self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
         self.append_instruction(self.instruction("i-1", text="重复"))
         self.assertEqual(self.wait(), '{"status":"timeout"}')
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertIn("重复指令 id：i-1", content)
-        self.assertNotIn("指令送达\n- 指令 ID：i-1\n- 类型：instruction\n- 正文：重复", content)
+        content = self.log_text()
+        self.assertNotIn("重复指令 id", content)
+        self.assertEqual(content.count("指令送达"), 1)
+        self.assertEqual(self.read_state()["consumed_ids"], ["i-1"])
+        self.assert_state_v2_shape()
 
-    def test_expired_instruction_is_skipped(self) -> None:
+    def test_consumed_control_instruction_not_redelivered(self) -> None:
+        self.append_instruction(self.instruction("w-1", kind="wait_user", text="等待"))
+        self.assertEqual(json.loads(self.wait())["id"], "w-1")
+        later = (FIXED_TIME + dt.timedelta(hours=48)).isoformat()
+        self.append_instruction(
+            self.instruction("w-1", kind="wait_user", text="等待", expires_at=later)
+        )
+        self.assertEqual(self.wait(), '{"status":"timeout"}')
+        state = self.assert_state_v2_shape()
+        self.assertEqual(state["consumed_ids"], ["w-1"])
+        self.assertEqual(state["consumed_expires"]["w-1"], later)
+        self.assertEqual(self.log_text().count("指令送达"), 1)
+
+    def test_expired_instruction_is_skipped_silently_and_not_remembered(self) -> None:
         old = FIXED_TIME - dt.timedelta(hours=2)
         self.append_instruction(
             self.instruction(
@@ -1813,9 +1929,8 @@ class WaitInstructionTests(TemporaryProjectMixin):
             )
         )
         self.assertEqual(self.wait(), '{"status":"timeout"}')
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertIn("指令已过期：i-1", content)
-        self.assertIsNone(self.read_state()["pending"])
+        self.assertFalse((self.project_dir / "state.json").exists())
+        self.assertFalse((self.project_dir / "log.md").exists())
 
     def test_wait_user_and_stop_are_consumed_immediately_with_idempotent_ack(self) -> None:
         for kind in ("wait_user", "stop"):
@@ -1828,25 +1943,43 @@ class WaitInstructionTests(TemporaryProjectMixin):
                 self.assertEqual(payload["type"], kind)
                 self.assertEqual(self.wait(ack_id=ident), '{"status":"timeout"}')
                 self.assertEqual(self.wait(ack_id=ident), '{"status":"timeout"}')
-                state = self.read_state()
+                state = self.assert_state_v2_shape()
                 self.assertIn(ident, state["consumed_ids"])
                 self.assertIsNone(state["pending"])
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        content = self.log_text()
         self.assertIn("ack：wait_user-1（幂等）", content)
         self.assertIn("ack：stop-1（幂等）", content)
 
-    def test_pending_expires_then_ack_is_idempotent(self) -> None:
+    def test_pending_expires_then_ack_errors_and_id_is_not_remembered(self) -> None:
         self.append_instruction(self.instruction("i-1", text="待确认"))
         self.assertEqual(json.loads(self.wait())["id"], "i-1")
         later = FIXED_TIME + dt.timedelta(hours=25)
         self.assertEqual(self.wait(now=later), '{"status":"timeout"}')
-        state = self.read_state()
+        state = self.assert_state_v2_shape()
         self.assertIsNone(state["pending"])
-        self.assertIn("i-1", state["consumed_ids"])
-        self.assertEqual(self.wait(now=later, ack_id="i-1"), '{"status":"timeout"}')
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        self.assertNotIn("i-1", state["consumed_ids"])
+        self.assertNotIn("i-1", state["consumed_expires"])
+        with self.assertRaises(an.ToolError) as caught:
+            self.wait(now=later, ack_id="i-1")
+        self.assertIn("参数错误", str(caught.exception))
+        content = self.log_text()
         self.assertIn("待确认指令已过期，已丢弃：i-1", content)
-        self.assertIn("ack：i-1（幂等）", content)
+        self.assertNotIn("ack：i-1（幂等）", content)
+        self.assertEqual(content.count("指令送达"), 1)
+
+    def test_ack_unknown_or_expired_consumed_id_errors(self) -> None:
+        self.append_instruction(self.instruction("i-1"))
+        self.assertEqual(json.loads(self.wait())["id"], "i-1")
+        self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
+        with self.assertRaises(an.ToolError) as caught:
+            self.wait(ack_id="i-unknown")
+        self.assertIn("参数错误", str(caught.exception))
+        later = FIXED_TIME + dt.timedelta(hours=25)
+        self.assertEqual(self.wait(now=later), '{"status":"timeout"}')
+        with self.assertRaises(an.ToolError) as caught:
+            self.wait(now=later, ack_id="i-1")
+        self.assertIn("参数错误", str(caught.exception))
+        self.assertEqual(self.read_state()["consumed_ids"], [])
 
     def test_ack_mismatch_does_not_modify_pending(self) -> None:
         self.append_instruction(self.instruction("i-1"))
@@ -1920,7 +2053,7 @@ class WaitInstructionTests(TemporaryProjectMixin):
             )
         self.assertEqual(result, '{"status":"timeout"}')
 
-    def test_rewrite_inserting_instruction_before_offset_is_delivered(self) -> None:
+    def test_rewrite_inserting_instruction_before_old_position_is_delivered(self) -> None:
         self.append_instruction(self.instruction("i-1", text="第一次"))
         self.assertEqual(json.loads(self.wait())["id"], "i-1")
         self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
@@ -1933,39 +2066,33 @@ class WaitInstructionTests(TemporaryProjectMixin):
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["id"], "i-new")
         self.assertEqual(payload["text"], "重写前插入")
-        state = self.read_state()
+        state = self.assert_state_v2_shape()
         self.assertEqual(state["pending"]["id"], "i-new")
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertIn("指令文件已被重写", content)
-        self.assertNotIn("重复指令 id：i-1", content)
+        content = self.log_text()
+        self.assertNotIn("指令文件已被重写", content)
+        self.assertNotIn("指令文件变短", content)
+        self.assertNotIn("重复指令 id", content)
         self.assertEqual(content.count("指令送达"), 2)
-        self.assert_state_hash_matches()
 
     def test_same_length_rewrite_is_detected(self) -> None:
         self.append_instruction(self.instruction("i-1", text="aaaa"))
         self.assertEqual(json.loads(self.wait())["id"], "i-1")
         self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
-        before = self.read_state()
         old_size = self.instructions.stat().st_size
-        self.assertEqual(before["instructions_offset"], old_size)
         self.rewrite_lines(self.instruction("i-2", text="bbbb"))
         self.assertEqual(self.instructions.stat().st_size, old_size)
         payload = json.loads(self.wait())
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["id"], "i-2")
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertIn("指令文件已被重写", content)
-        self.assert_state_hash_matches()
+        self.assertEqual(self.log_text().count("指令送达"), 2)
+        self.assert_state_v2_shape()
 
-    def test_rewrite_mid_line_offset_does_not_swallow_new_instruction(self) -> None:
+    def test_rewrite_mid_line_does_not_swallow_new_instruction(self) -> None:
         self.append_instruction(self.instruction("i-1", text="第一次"))
         self.append_instruction(self.instruction("i-1", text="重复"))
         self.assertEqual(json.loads(self.wait())["id"], "i-1")
         self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
-        self.assertIn(
-            "重复指令 id：i-1",
-            (self.project_dir / "log.md").read_text(encoding="utf-8"),
-        )
+        self.assertEqual(self.log_text().count("指令送达"), 1)
         self.rewrite_lines(
             self.instruction("i-1", text="第一次"),
             self.instruction("i-new", text="新指令"),
@@ -1974,24 +2101,10 @@ class WaitInstructionTests(TemporaryProjectMixin):
         payload = json.loads(self.wait())
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["id"], "i-new")
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertNotIn("坏行", content)
-        state = self.read_state()
-        expected_offset = len(
-            (
-                json.dumps(self.instruction("i-1", text="第一次"), ensure_ascii=False)
-                + "\n"
-            ).encode("utf-8")
-        ) + len(
-            (
-                json.dumps(self.instruction("i-new", text="新指令"), ensure_ascii=False)
-                + "\n"
-            ).encode("utf-8")
-        )
-        self.assertEqual(state["instructions_offset"], expected_offset)
-        self.assert_state_hash_matches()
+        self.assertNotIn("坏行", self.log_text())
+        self.assert_state_v2_shape()
 
-    def test_shrink_rewind_still_works_and_logs(self) -> None:
+    def test_shrink_rewrite_delivers_new_instruction(self) -> None:
         self.append_instruction(self.instruction("i-1", text="第一次"))
         self.append_instruction(self.instruction("i-2", text="第二条"))
         self.assertEqual(json.loads(self.wait())["id"], "i-1")
@@ -2001,11 +2114,11 @@ class WaitInstructionTests(TemporaryProjectMixin):
         payload = json.loads(self.wait())
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["id"], "i-3")
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertIn("指令文件变短，已从头重读", content)
+        content = self.log_text()
+        self.assertNotIn("指令文件变短", content)
         self.assertNotIn("重复指令 id", content)
         self.assertEqual(content.count("指令送达"), 3)
-        self.assert_state_hash_matches()
+        self.assert_state_v2_shape()
 
     def test_rewrite_during_pending_then_ack_returns_new_instruction(self) -> None:
         self.append_instruction(self.instruction("i-1", text="待确认"))
@@ -2017,14 +2130,14 @@ class WaitInstructionTests(TemporaryProjectMixin):
         payload = json.loads(self.wait(ack_id="i-1"))
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["id"], "i-new")
-        state = self.read_state()
+        state = self.assert_state_v2_shape()
         self.assertIn("i-1", state["consumed_ids"])
         self.assertEqual(state["pending"]["id"], "i-new")
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertIn("指令文件已被重写", content)
-        self.assert_state_hash_matches()
+        content = self.log_text()
+        self.assertNotIn("指令文件已被重写", content)
+        self.assertEqual(content.count("指令送达"), 2)
 
-    def test_rescan_does_not_duplicate_delivery_or_spam_duplicate_warnings(self) -> None:
+    def test_rescan_does_not_duplicate_delivery_or_warn_again(self) -> None:
         self.append_instruction(self.instruction("i-1", text="第一条"))
         self.append_instruction(self.instruction("i-2", text="第二条"))
         self.assertEqual(json.loads(self.wait())["id"], "i-1")
@@ -2038,62 +2151,58 @@ class WaitInstructionTests(TemporaryProjectMixin):
         payload = json.loads(self.wait())
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["id"], "i-3")
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
+        content = self.log_text()
         self.assertNotIn("重复指令 id", content)
         self.assertEqual(content.count("指令送达"), 3)
-        self.assertEqual(content.count("指令文件已被重写"), 1)
-        self.assert_state_hash_matches()
+        self.assert_state_v2_shape()
 
-    def test_legacy_state_without_prefix_hash_rescans_once(self) -> None:
-        self.append_instruction(self.instruction("i-1", text="第一条"))
-        self.assertEqual(json.loads(self.wait())["id"], "i-1")
-        self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
-        state_path = self.project_dir / "state.json"
-        legacy = self.read_state()
-        legacy.pop("instructions_prefix_sha256", None)
-        state_path.write_text(
-            json.dumps(legacy, ensure_ascii=False, separators=(",", ":")),
-            encoding="utf-8",
-        )
-        self.append_instruction(self.instruction("i-2", text="第二条"))
-        payload = json.loads(self.wait())
-        self.assertEqual(payload["status"], "ok")
-        self.assertEqual(payload["id"], "i-2")
-        self.assert_state_hash_matches()
-        self.append_instruction(self.instruction("i-3", text="第三条"))
-        payload = json.loads(self.wait(ack_id="i-2"))
-        self.assertEqual(payload["status"], "ok")
-        self.assertEqual(payload["id"], "i-3")
-        self.assert_state_hash_matches()
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertEqual(content.count("缺少指令前缀校验信息"), 1)
-        self.assertNotIn("指令文件已被重写", content)
-        self.assertNotIn("重复指令 id", content)
-
-    def test_unchanged_prefix_does_not_rescan(self) -> None:
-        self.append_instruction(self.instruction("i-1", text="第一条"))
-        self.assertEqual(json.loads(self.wait())["id"], "i-1")
-        self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
-        self.append_instruction(self.instruction("i-2", text="第二条"))
-        self.assertEqual(json.loads(self.wait())["id"], "i-2")
-        self.assertEqual(self.wait(ack_id="i-2"), '{"status":"timeout"}')
-        content = (self.project_dir / "log.md").read_text(encoding="utf-8")
-        self.assertNotIn("指令文件已被重写", content)
-        self.assertNotIn("指令文件变短", content)
-        self.assertNotIn("缺少指令前缀校验信息", content)
-        self.assert_state_hash_matches()
-
-    def test_invalid_prefix_hash_in_state_is_corrupt(self) -> None:
+    def test_v2_state_validation_rejects_bad_shapes(self) -> None:
         self.append_instruction(self.instruction("i-1", text="待确认"))
         self.assertEqual(json.loads(self.wait())["id"], "i-1")
+        self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
         state_path = self.project_dir / "state.json"
         valid = self.read_state()
-        for bad in ("not-a-hash", "A" * 64, "g" * 64, "0" * 63, 123, True):
-            with self.subTest(bad=bad):
-                corrupted = dict(valid)
-                corrupted["instructions_prefix_sha256"] = bad
+        good_hash = hashlib.sha256(b"x").hexdigest()
+        expiry = (FIXED_TIME + dt.timedelta(hours=24)).isoformat()
+
+        def mutated(**changes: object) -> dict[str, object]:
+            data = json.loads(json.dumps(valid))
+            data.update(changes)
+            return data
+
+        cases = [
+            ("unknown-version", mutated(instructions_scan_version=3)),
+            ("bool-version", mutated(instructions_scan_version=True)),
+            ("string-version", mutated(instructions_scan_version="2")),
+            ("duplicate-consumed", mutated(consumed_ids=["i-1", "i-1"])),
+            ("expires-extra-key", mutated(consumed_expires={"i-1": expiry, "i-x": expiry})),
+            ("expires-missing-key", mutated(consumed_expires={})),
+            ("expires-missing-field", {k: v for k, v in valid.items() if k != "consumed_expires"}),
+            ("expires-naive", mutated(consumed_expires={"i-1": "2027-01-02T00:00:00"})),
+            ("consumed-not-list", mutated(consumed_ids="i-1")),
+            ("consumed-missing-field", {k: v for k, v in valid.items() if k != "consumed_ids"}),
+            ("consumed-non-string", mutated(consumed_ids=[1])),
+            ("warned-not-list", mutated(warned_bad_lines="abc")),
+            ("warned-bad-hex", mutated(warned_bad_lines=["A" * 64])),
+            ("warned-short", mutated(warned_bad_lines=["0" * 63])),
+            ("warned-duplicate", mutated(warned_bad_lines=[good_hash, good_hash])),
+            ("rate-limits-not-dict", mutated(rate_limits=[])),
+            (
+                "pending-bad-type",
+                mutated(
+                    pending={
+                        "id": "i-2",
+                        "type": "stop",
+                        "text": "x",
+                        "ts": FIXED_TIME.isoformat(),
+                    }
+                ),
+            ),
+        ]
+        for name, payload in cases:
+            with self.subTest(case=name):
                 state_path.write_text(
-                    json.dumps(corrupted, ensure_ascii=False, separators=(",", ":")),
+                    json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
                     encoding="utf-8",
                 )
                 before = state_path.read_bytes()
@@ -2101,6 +2210,143 @@ class WaitInstructionTests(TemporaryProjectMixin):
                     self.wait()
                 self.assertIn("状态文件损坏或无法读取", str(caught.exception))
                 self.assertEqual(state_path.read_bytes(), before)
+
+    def test_legacy_state_migrates_into_consumed_ids(self) -> None:
+        self.append_instruction(self.instruction("i-1", text="第一条"))
+        self.append_instruction(self.instruction("i-2", text="第二条"))
+        self.append_instruction(self.instruction("i-3", text="第三条"))
+        prefix = self.line_bytes(
+            self.instruction("i-1", text="第一条")
+        ) + self.line_bytes(self.instruction("i-2", text="第二条"))
+        self.legacy_state(
+            offset=len(prefix),
+            prefix_hash=hashlib.sha256(prefix).hexdigest(),
+            consumed_ids=["i-1", "i-gone"],
+            seen_ids=["i-2"],
+        )
+        payload = json.loads(self.wait())
+        self.assertEqual(payload["id"], "i-3")
+        state = self.assert_state_v2_shape()
+        self.assertEqual(set(state["consumed_ids"]), {"i-1", "i-2", "i-gone"})
+        expiry = (FIXED_TIME + dt.timedelta(hours=24)).isoformat()
+        self.assertEqual(state["consumed_expires"]["i-1"], expiry)
+        self.assertEqual(state["consumed_expires"]["i-2"], expiry)
+        self.assertEqual(state["consumed_expires"]["i-gone"], expiry)
+        content = self.log_text()
+        self.assertIn("状态文件已升级到整文件扫描（v2）：并入 3 条已消费记录。", content)
+        self.assertEqual(content.count("指令送达"), 1)
+        self.assertNotIn("指令文件已被重写", content)
+
+    def test_legacy_migration_ignores_prefix_when_hash_mismatch(self) -> None:
+        self.append_instruction(self.instruction("i-1", text="第一条"))
+        self.append_instruction(self.instruction("i-2", text="第二条"))
+        prefix = self.line_bytes(self.instruction("i-1", text="第一条"))
+        self.legacy_state(offset=len(prefix), prefix_hash="0" * 64)
+        payload = json.loads(self.wait())
+        self.assertEqual(payload["id"], "i-1")
+        state = self.assert_state_v2_shape()
+        self.assertNotIn("i-1", state["consumed_ids"])
+        self.assertNotIn("i-2", state["consumed_ids"])
+
+    def test_legacy_migration_ignores_prefix_without_hash(self) -> None:
+        self.append_instruction(self.instruction("i-1", text="第一条"))
+        prefix = self.line_bytes(self.instruction("i-1", text="第一条"))
+        self.legacy_state(offset=len(prefix), prefix_hash=None)
+        self.assertEqual(json.loads(self.wait())["id"], "i-1")
+
+    def test_legacy_migration_excludes_pending_from_consumed(self) -> None:
+        self.append_instruction(self.instruction("i-p", text="待确认"))
+        pending = {
+            "id": "i-p",
+            "type": "instruction",
+            "text": "待确认",
+            "ts": FIXED_TIME.isoformat(),
+            "expires_at": (FIXED_TIME + dt.timedelta(hours=24)).isoformat(),
+        }
+        self.legacy_state(consumed_ids=["i-p"], seen_ids=["i-p"], pending=pending)
+        first = json.loads(self.wait())
+        self.assertEqual(first["id"], "i-p")
+        state = self.assert_state_v2_shape()
+        self.assertEqual(state["pending"]["id"], "i-p")
+        self.assertNotIn("i-p", state["consumed_ids"])
+        self.assertNotIn("i-p", state["consumed_expires"])
+        self.assertIn("当前 pending 指令不计入已消费", self.log_text())
+        self.assertEqual(self.log_text().count("指令送达"), 0)
+        self.assertEqual(self.wait(ack_id="i-p"), '{"status":"timeout"}')
+        state = self.assert_state_v2_shape()
+        self.assertIsNone(state["pending"])
+        self.assertEqual(state["consumed_ids"], ["i-p"])
+        self.assertEqual(
+            state["consumed_expires"]["i-p"],
+            (FIXED_TIME + dt.timedelta(hours=24)).isoformat(),
+        )
+
+    def test_legacy_migration_pending_expired_is_not_consumed(self) -> None:
+        self.append_instruction(self.instruction("i-p", text="待确认"))
+        pending = {
+            "id": "i-p",
+            "type": "instruction",
+            "text": "待确认",
+            "ts": FIXED_TIME.isoformat(),
+            "expires_at": (FIXED_TIME + dt.timedelta(hours=24)).isoformat(),
+        }
+        self.legacy_state(consumed_ids=["i-p"], pending=pending)
+        later = FIXED_TIME + dt.timedelta(hours=25)
+        self.assertEqual(self.wait(now=later), '{"status":"timeout"}')
+        state = self.assert_state_v2_shape()
+        self.assertIsNone(state["pending"])
+        self.assertNotIn("i-p", state["consumed_ids"])
+        with self.assertRaises(an.ToolError) as caught:
+            self.wait(now=later, ack_id="i-p")
+        self.assertIn("参数错误", str(caught.exception))
+
+    def test_prune_extends_expiry_from_duplicate_lines_before_dropping(self) -> None:
+        short = (FIXED_TIME + dt.timedelta(hours=1)).isoformat()
+        long = (FIXED_TIME + dt.timedelta(hours=48)).isoformat()
+        self.append_instruction(self.instruction("i-1", text="短", expires_at=short))
+        self.assertEqual(json.loads(self.wait())["id"], "i-1")
+        self.assertEqual(self.wait(ack_id="i-1"), '{"status":"timeout"}')
+        self.append_instruction(self.instruction("i-1", text="长", expires_at=long))
+        later = FIXED_TIME + dt.timedelta(hours=2)
+        self.assertEqual(self.wait(now=later), '{"status":"timeout"}')
+        state = self.assert_state_v2_shape()
+        self.assertIn("i-1", state["consumed_ids"])
+        self.assertEqual(state["consumed_expires"]["i-1"], long)
+        self.assertEqual(self.log_text().count("指令送达"), 1)
+
+    def test_consumed_ids_are_not_capped_at_1000(self) -> None:
+        total = 1005
+        for index in range(total):
+            self.append_instruction(
+                self.instruction(f"i-{index}", kind="wait_user", text="继续")
+            )
+        for index in range(total):
+            payload = json.loads(self.wait())
+            self.assertEqual(payload["id"], f"i-{index}")
+        state = self.assert_state_v2_shape()
+        self.assertEqual(len(state["consumed_ids"]), total)
+        self.assertEqual(len(state["consumed_expires"]), total)
+
+    def test_long_poll_bad_line_warning_once_then_new_instruction_delivered(self) -> None:
+        self.append_raw(b"{bad\n")
+        self.assertEqual(self.wait(), '{"status":"timeout"}')
+        self.assertEqual(self.log_text().count("坏行（字节偏移 0）"), 1)
+        thread, holder = self.start_wait(timeout_seconds=5)
+        self.wait_until_active()
+        time.sleep(1.3)
+        self.assertEqual(self.log_text().count("坏行（字节偏移 0）"), 1)
+        self.append_instruction(self.instruction("i-1", text="长轮询期间追加"))
+        thread.join(6)
+        self.assertFalse(thread.is_alive())
+        self.assertNotIn("error", holder)
+        payload = json.loads(holder["result"])
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["id"], "i-1")
+        content = self.log_text()
+        self.assertEqual(content.count("坏行（字节偏移 0）"), 1)
+        self.assertEqual(content.count("指令送达"), 1)
+        state = self.assert_state_v2_shape()
+        self.assertEqual(state["pending"]["id"], "i-1")
 
     def test_cancel_during_wait_returns_none_without_archive(self) -> None:
         cancel = threading.Event()
@@ -3684,7 +3930,7 @@ class V03DoctorCoverageTests(TemporaryProjectMixin):
             "660000",
             "notify",
             "wait_instruction",
-            "0.9.1",
+            "0.10.0",
         ):
             self.assertIn(marker, report)
 

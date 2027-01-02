@@ -399,6 +399,51 @@ test('readClaimState accepts all state fields written by the core', (t) => {
   assert.deepEqual([...parsed.pending], ['p']);
 });
 
+test('v2 state is accepted, consumed instructions stay claimed, and pruned controls stop suppressing', (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  // state.json as written by core 0.10.0: no instructions_offset / seen_ids.
+  writeState(dir, {
+    instructions_scan_version: 2,
+    consumed_ids: ['i-consumed', 'i-stop'],
+    consumed_expires: {
+      'i-consumed': iso(NOW + HOUR),
+      'i-stop': iso(NOW + HOUR),
+    },
+    pending: null,
+    rate_limits: {},
+    warned_bad_lines: [],
+  });
+  writeInstruction(dir, instruction({ id: 'i-consumed' }));
+  writeInstruction(dir, instruction({ id: 'i-open' }));
+  writeInstruction(dir, instruction({ id: 'i-stop', type: 'stop' }));
+
+  const parsed = readClaimState(dir);
+  assert.deepEqual([...parsed.seen], []);
+  assert.deepEqual([...parsed.consumed].sort(), ['i-consumed', 'i-stop']);
+  assert.deepEqual([...parsed.pending], []);
+
+  const scan = scanProject(dataDir, 'demo', NOW);
+  assert.equal(scan.ok, true);
+  assert.deepEqual(scan.unclaimedNormalIds, ['i-open']);
+  assert.deepEqual(scan.claimedControls, [{ id: 'i-stop', type: 'stop', line: 2 }]);
+
+  // After the core prunes the expired control from consumed_ids/consumed_expires,
+  // the plugin no longer sees it as a claimed control and suppression is lifted.
+  writeState(dir, {
+    instructions_scan_version: 2,
+    consumed_ids: ['i-consumed'],
+    consumed_expires: { 'i-consumed': iso(NOW + HOUR) },
+    pending: null,
+    rate_limits: {},
+    warned_bad_lines: [],
+  });
+  const afterPrune = scanProject(dataDir, 'demo', NOW);
+  assert.equal(afterPrune.ok, true);
+  assert.deepEqual(afterPrune.unclaimedNormalIds, ['i-open']);
+  assert.deepEqual(afterPrune.claimedControls, []);
+});
+
 test('a wake message has an id, uses the project name only, and never contains instruction text', () => {
   const message = buildWakeMessage('demo');
   assert.match(message.id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
