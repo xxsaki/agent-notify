@@ -33,13 +33,34 @@ const SCHEMASTERY_URL = (() => {
   return located ? pathToFileURL(located).href : null;
 })();
 
+function locateDshTools() {
+  const candidates = [];
+  if (process.env.DSH_INSTALL_DIR) {
+    candidates.push(path.resolve(process.env.DSH_INSTALL_DIR, '..', 'dsh-tools', 'lib', 'index.js'));
+  }
+  if (process.versions.electron) {
+    candidates.push(path.resolve(
+      path.dirname(process.execPath),
+      'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'dsh-tools', 'lib', 'index.js',
+    ));
+  }
+  candidates.push(path.resolve(path.dirname(process.execPath), 'node_modules', '@deepseek-ai', 'dsh-tools', 'lib', 'index.js'));
+  return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
+const DSH_TOOLS_URL = (() => {
+  const located = locateDshTools();
+  return located ? pathToFileURL(located).href : null;
+})();
+
 registerHooks({
   resolve(specifier, context, nextResolve) {
-    if (specifier === '@deepseek-ai/schemastery') {
+    if (specifier === '@deepseek-ai/schemastery' || specifier === '@deepseek-ai/dsh-tools') {
       try {
         return nextResolve(specifier, context);
       } catch (error) {
-        if (SCHEMASTERY_URL) return { url: SCHEMASTERY_URL, shortCircuit: true };
+        const mapped = specifier === '@deepseek-ai/schemastery' ? SCHEMASTERY_URL : DSH_TOOLS_URL;
+        if (mapped) return { url: mapped, shortCircuit: true };
         throw error;
       }
     }
@@ -47,7 +68,10 @@ registerHooks({
   },
 });
 
+const REAL_DEFINE_TOOL = DSH_TOOLS_URL ? (await import(DSH_TOOLS_URL)).defineTool : null;
+
 const {
+  buildNativeTools,
   buildBacklogHintMessage,
   buildWakeMessage,
   collectUnclaimed,
@@ -71,6 +95,15 @@ const {
   writeWakeState,
   apply,
   resolveCorePaths,
+  runCoreCli,
+  readNativeToolsSpec,
+  nativeToolParameters,
+  NATIVE_TOOL_NAMES,
+  NATIVE_NOTIFY_TIMEOUT_MS,
+  NATIVE_WAIT_MAX_TIMEOUT_MS,
+  NATIVE_WAIT_MARGIN_MS,
+  NATIVE_WAIT_DEFAULT_SECONDS,
+  NATIVE_WAIT_MAX_SECONDS,
   readEmailSettings,
   saveEmailSettings,
   runEmailTestSend,
@@ -175,6 +208,8 @@ test('normalizeConfig keeps the default disabled and validates global settings',
     { enabled: true, dataDir: '' },
     { enabled: true, dataDir: 'relative/data' },
     { enabled: true, dataDir: 42 },
+    { enabled: true, dataDir: 'C:/temp', nativeTools: 'yes' },
+    { enabled: true, dataDir: 'C:/temp', nativeTools: 1 },
     { enabled: true, dataDir: 'C:/temp', projects: [] },
     { enabled: true, dataDir: 'C:/temp', projects: 'demo' },
   ]) {
@@ -200,6 +235,7 @@ test('normalizeConfig accepts an absolute path and ignores invalid or conflictin
   };
   const result = normalizeConfig(raw, (_level, message) => logs.push(message));
   assert.equal(result.active, true);
+  assert.equal(result.nativeTools, false);
   assert.equal(result.dataDir, path.resolve('C:/agent-notify-data'));
   assert.deepEqual(result.projects, [{ project: 'gamma', sessionId: 'other-session' }]);
   assert.equal(logs.some((line) => line.includes('alpha')), true);
@@ -213,8 +249,25 @@ test('normalizeConfig allows active with no mappings but warns', () => {
     (_level, message) => logs.push(message),
   );
   assert.equal(result.active, true);
+  assert.equal(result.nativeTools, false);
   assert.deepEqual(result.projects, []);
   assert.equal(logs.length, 1);
+});
+
+test('normalizeConfig carries nativeTools and rejects non-boolean values', () => {
+  const logs = [];
+  const enabled = normalizeConfig(
+    { enabled: true, nativeTools: true, dataDir: 'C:/agent-notify-data' },
+    (_level, message) => logs.push(message),
+  );
+  assert.equal(enabled.active, true);
+  assert.equal(enabled.nativeTools, true);
+  const disabled = normalizeConfig(
+    { enabled: false, nativeTools: 'yes' },
+    (_level, message) => logs.push(message),
+  );
+  assert.deepEqual(disabled, { active: false });
+  assert.ok(logs.some((line) => line.includes('nativeTools 必须是布尔值')));
 });
 
 test('collectUnclaimed includes only unexpired, unclaimed, valid instructions', (t) => {
@@ -657,7 +710,7 @@ test('apply registers one effect only for a valid active configuration and clean
 test('package manifest exports localized metadata, the icon, the patch, and the client entry', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-muse-dispatch');
-  assert.equal(pkg.version, '0.8.0');
+  assert.equal(pkg.version, '0.9.0');
   assert.equal(pkg.private, true);
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.exports['.'], './index.js');
@@ -673,9 +726,12 @@ test('package manifest exports localized metadata, the icon, the patch, and the 
   });
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.optionalDependencies, undefined);
-  assert.deepEqual(pkg.peerDependencies, { '@deepseek-ai/schemastery': '~3.21.0' });
+  assert.deepEqual(pkg.peerDependencies, {
+    '@deepseek-ai/schemastery': '~3.21.0',
+    '@deepseek-ai/dsh-tools': '0.4.0-rc.2',
+  });
   assert.equal(pkg.scripts, undefined);
-  for (const file of ['index.js', 'client.js', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md']) {
+  for (const file of ['index.js', 'client.js', 'native-tools.json', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md']) {
     assert.ok(pkg.files.includes(file), `files must include ${file}`);
   }
   for (const locale of ['en', 'zh']) {
@@ -694,9 +750,12 @@ test('package manifest exports localized metadata, the icon, the patch, and the 
   assert.ok(patch.includes("name: 'dsh-muse-dispatch'"));
   assert.ok(patch.includes('enabled: false'));
   assert.ok(patch.includes('paused: false'));
+  assert.ok(patch.includes('nativeTools: true'));
   const source = fs.readFileSync(path.join(PACKAGE_DIR, 'index.js'), 'utf8');
   assert.ok(source.includes('createEmailHandler'));
   assert.ok(source.includes('loader/volatile-update'));
+  assert.ok(source.includes('native-tools.json'));
+  assert.ok(source.includes("ctx.inject(['tools']"));
   const client = fs.readFileSync(path.join(PACKAGE_DIR, 'client.js'), 'utf8');
   assert.ok(client.includes("type: 'password'"));
   assert.ok(client.includes("id: 'dsh-muse-dispatch'"));
@@ -722,12 +781,15 @@ test('package manifest exports localized metadata, the icon, the patch, and the 
 test('validateConfig is strict about the whole configuration', () => {
   assert.equal(validateConfig(undefined).ok, false);
   assert.equal(validateConfig(null).ok, false);
-  assert.deepEqual(validateConfig({ enabled: false }), { ok: true, active: false, paused: false, dataDir: '', projects: [] });
-  assert.deepEqual(validateConfig({ enabled: false, paused: true }), { ok: true, active: false, paused: true, dataDir: '', projects: [] });
+  assert.deepEqual(validateConfig({ enabled: false }), { ok: true, active: false, paused: false, nativeTools: false, dataDir: '', projects: [] });
+  assert.deepEqual(validateConfig({ enabled: false, paused: true }), { ok: true, active: false, paused: true, nativeTools: false, dataDir: '', projects: [] });
+  assert.deepEqual(validateConfig({ enabled: false, nativeTools: true }), { ok: true, active: false, paused: false, nativeTools: true, dataDir: '', projects: [] });
   for (const raw of [
     { enabled: 'true' },
     { enabled: false, paused: 'true' },
     { enabled: true, paused: 1 },
+    { enabled: false, nativeTools: 'true' },
+    { enabled: true, nativeTools: 1 },
     { enabled: true },
     { enabled: true, dataDir: 'relative/dir' },
     { enabled: true, dataDir: 42 },
@@ -744,11 +806,15 @@ test('validateConfig is strict about the whole configuration', () => {
   assert.equal(ok.ok, true);
   assert.equal(ok.active, true);
   assert.equal(ok.paused, false);
+  assert.equal(ok.nativeTools, false);
   assert.equal(ok.dataDir, path.resolve('C:/temp/data'));
   assert.deepEqual(ok.projects, [{ project: 'demo', sessionId: 'session-1' }]);
   const pausedOk = validateConfig({ enabled: true, paused: true, dataDir: 'C:/temp/data', projects: {} });
   assert.equal(pausedOk.ok, true);
   assert.equal(pausedOk.paused, true);
+  const nativeOk = validateConfig({ enabled: false, nativeTools: true });
+  assert.equal(nativeOk.ok, true);
+  assert.equal(nativeOk.nativeTools, true);
 });
 
 test('apply hot-applies volatile config updates and keeps the last valid configuration', (t) => {
@@ -823,6 +889,7 @@ test('apply registers a read-only route that reflects the live data directory', 
     logger: { info() {}, warn() {} },
     effect() {},
     inject(deps, callback) {
+      if (deps.includes('tools')) return;
       assert.deepEqual(deps, ['webServer']);
       callback(webCtx);
     },
@@ -1927,4 +1994,492 @@ test('apply registers the email routes behind authentication', () => {
   const projects = routes.find((route) => route.path === '/muse-dispatch/projects');
   assert.ok(projects);
   assert.equal('auth' in projects, false);
+});
+
+test('native-tools.json is the single source for native tool metadata', () => {
+  const spec = readNativeToolsSpec();
+  assert.equal(spec.version, 1);
+  assert.deepEqual(spec.tools.map((tool) => tool.name), [...NATIVE_TOOL_NAMES]);
+  const notifyParams = nativeToolParameters(spec.tools[0].inputSchema);
+  assert.deepEqual(Object.keys(notifyParams), ['task', 'status', 'summary', 'source', 'details', 'risk', 'next', 'project']);
+  assert.equal(notifyParams.task.required, true);
+  assert.equal(notifyParams.status.required, true);
+  assert.equal(notifyParams.summary.required, true);
+  assert.equal(notifyParams.source.required, undefined);
+  assert.deepEqual(notifyParams.status.enum, ['done', 'blocked', 'failed', 'question']);
+  assert.equal('pattern' in notifyParams.project, false);
+  const waitParams = nativeToolParameters(spec.tools[1].inputSchema);
+  assert.deepEqual(Object.keys(waitParams), ['project', 'timeout_seconds', 'ack_id']);
+  assert.equal(waitParams.project.required, true);
+  assert.equal(waitParams.timeout_seconds.type, 'integer');
+  assert.equal(waitParams.timeout_seconds.default, 20);
+  assert.equal(waitParams.timeout_seconds.required, undefined);
+  assert.equal('minimum' in waitParams.timeout_seconds, false);
+  assert.equal('maximum' in waitParams.timeout_seconds, false);
+});
+
+test('buildNativeTools builds both tools with the expected metadata', () => {
+  const calls = [];
+  const tools = buildNativeTools((options) => {
+    calls.push(options);
+    return options;
+  }, { config: {} });
+  assert.deepEqual(tools.map((tool) => tool.name), ['notify', 'wait_instruction']);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].timeoutMs, NATIVE_NOTIFY_TIMEOUT_MS);
+  assert.equal(calls[1].timeoutMs, NATIVE_WAIT_MAX_TIMEOUT_MS);
+  assert.equal(NATIVE_NOTIFY_TIMEOUT_MS, 120000);
+  assert.equal(NATIVE_WAIT_MAX_TIMEOUT_MS, 610000);
+  assert.equal(calls[0].host, 'independent');
+  assert.equal(calls[0].isConcurrencySafe({ task: 't', status: 'done', summary: 's' }), false);
+  assert.equal(calls[1].isConcurrencySafe({ project: 'demo' }), false);
+  assert.deepEqual(calls[0].output.schema, { type: 'string' });
+  assert.deepEqual(calls[0].output.render({}, 'hello'), [{ type: 'text', text: 'hello' }]);
+  assert.deepEqual(calls[1].output.render({}, ''), [{ type: 'text', text: '' }]);
+  assert.equal(calls[0].parameters.task.required, true);
+  assert.equal(calls[1].parameters.timeout_seconds.default, 20);
+});
+
+test('native tools build with the real DSH defineTool', { skip: REAL_DEFINE_TOOL ? false : 'dsh-tools not found' }, async () => {
+  const tools = buildNativeTools(REAL_DEFINE_TOOL, { config: {} });
+  assert.deepEqual(tools.map((tool) => tool.name), ['notify', 'wait_instruction']);
+  assert.equal(tools[0].parameters.type, 'object');
+  assert.deepEqual(tools[0].parameters.required, ['task', 'status', 'summary']);
+  assert.equal(tools[0].parameters.properties.status.enum.length, 4);
+  assert.equal(tools[1].parameters.properties.timeout_seconds.default, 20);
+  assert.equal(tools[0].timeoutMs, 120000);
+  assert.equal(tools[1].timeoutMs, 610000);
+  assert.equal(tools[0].host, 'independent');
+  assert.equal(tools[0].isConcurrencySafe({ task: 't', status: 'done', summary: 's' }), false);
+  assert.equal(tools[1].isConcurrencySafe({ project: 'demo' }), false);
+  await assert.rejects(() => tools[0].execute({ task: 't' }, {}), /invalid arguments/);
+  await assert.rejects(() => tools[0].execute({ task: 't', status: 'bogus', summary: 's' }, {}), /invalid arguments/);
+  await assert.rejects(() => tools[1].execute({ project: 'demo', timeout_seconds: 1.5 }, {}), /invalid arguments/);
+  await assert.rejects(() => tools[1].execute({ project: 'demo', timeout_seconds: -5 }, {}), /不小于 0 的整数/);
+
+  const child = fakeChild();
+  let captured;
+  const executableTools = buildNativeTools(REAL_DEFINE_TOOL, {
+    config: {},
+    env: { PATH: 'x' },
+    spawnImpl: (command, argv) => {
+      captured = { command, argv };
+      return child;
+    },
+  });
+  const waiting = executableTools[1].execute({ project: 'demo', timeout_seconds: 0, ack_id: 'ack-1' }, {});
+  setImmediate(() => {
+    child.stdout.emit('data', 'done');
+    child.emit('close', 0, null);
+  });
+  assert.equal(await waiting, 'done');
+  assert.deepEqual(captured.argv.slice(1), ['wait', 'demo', '--timeout=0', '--ack-id=ack-1']);
+});
+
+test('runCoreCli runs notify with safe argv, env, and returns stdout', async (t) => {
+  const { dataDir, root } = makeTemp(t);
+  const child = fakeChild();
+  const calls = [];
+  const promise = runCoreCli({
+    config: { dataDir, coreConfigPath: path.join(root, 'config.json'), pythonPath: 'C:/py/python.exe' },
+    args: ['notify', '--task=t1', '--status=done', '--summary=s1', '--details=d1', '--project=demo'],
+    timeoutMs: 120000,
+    env: { PATH: 'x' },
+    spawnImpl: (command, argv, options) => {
+      calls.push({ command, argv, options });
+      return child;
+    },
+  });
+  setImmediate(() => {
+    child.stdout.emit('data', Buffer.from('发送成功\n', 'utf8'));
+    child.emit('close', 0, null);
+  });
+  const stdout = await promise;
+  assert.equal(stdout, '发送成功\n');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, 'C:/py/python.exe');
+  assert.equal(calls[0].argv[0], resolveCorePaths({}, {}).scriptPath);
+  assert.deepEqual(calls[0].argv.slice(1), ['notify', '--task=t1', '--status=done', '--summary=s1', '--details=d1', '--project=demo']);
+  assert.equal(calls[0].options.shell, false);
+  assert.equal(calls[0].options.windowsHide, true);
+  assert.deepEqual(calls[0].options.stdio, ['ignore', 'pipe', 'pipe']);
+  assert.equal(calls[0].options.env.AGENT_NOTIFY_CONFIG, path.join(root, 'config.json'));
+  assert.equal(calls[0].options.env.PYTHONIOENCODING, 'utf-8');
+  assert.equal(calls[0].options.env.AGENT_NOTIFY_DATA_DIR, dataDir);
+  assert.deepEqual(Object.keys(calls[0].options.env).sort(), ['AGENT_NOTIFY_CONFIG', 'AGENT_NOTIFY_DATA_DIR', 'PATH', 'PYTHONIOENCODING']);
+});
+
+test('runCoreCli omits AGENT_NOTIFY_DATA_DIR when dataDir is empty', async () => {
+  const child = fakeChild();
+  let seenEnv;
+  const promise = runCoreCli({
+    config: {},
+    args: ['wait', 'demo', '--timeout=0'],
+    timeoutMs: 10000,
+    env: { PATH: 'x' },
+    spawnImpl: (_command, _argv, options) => {
+      seenEnv = options.env;
+      return child;
+    },
+  });
+  setImmediate(() => child.emit('close', 0, null));
+  assert.equal(await promise, '');
+  assert.equal('AGENT_NOTIFY_DATA_DIR' in seenEnv, false);
+  assert.equal(seenEnv.PYTHONIOENCODING, 'utf-8');
+});
+
+test('native notify tool forwards only defined fields and returns stdout', async (t) => {
+  const { dataDir, root } = makeTemp(t);
+  const calls = [];
+  const child = fakeChild();
+  const tools = buildNativeTools((options) => options, {
+    config: { dataDir, coreConfigPath: path.join(root, 'config.json') },
+    env: { PATH: 'x' },
+    spawnImpl: (command, argv, spawnOptions) => {
+      calls.push({ command, argv, spawnOptions });
+      return child;
+    },
+  });
+  const notify = tools[0];
+  const promise = notify.execute({ task: 'T', status: 'done', summary: 'S', details: 'D', project: 'demo' }, {});
+  setImmediate(() => {
+    child.stdout.emit('data', 'OK');
+    child.emit('close', 0, null);
+  });
+  assert.equal(await promise, 'OK');
+  assert.equal(calls[0].command, 'python');
+  assert.deepEqual(calls[0].argv.slice(1), ['notify', '--task=T', '--status=done', '--summary=S', '--details=D', '--project=demo']);
+  assert.equal(calls[0].spawnOptions.env.PYTHONIOENCODING, 'utf-8');
+});
+
+test('native wait tool maps default, zero, clamped timeouts, ack_id, and hard timeout', async () => {
+  const cases = [
+    [{ project: 'demo' }, ['wait', 'demo', '--timeout=20'], 20000 + NATIVE_WAIT_MARGIN_MS],
+    [{ project: 'demo', timeout_seconds: 0 }, ['wait', 'demo', '--timeout=0'], 0 + NATIVE_WAIT_MARGIN_MS],
+    [{ project: 'demo', timeout_seconds: 700 }, ['wait', 'demo', '--timeout=600'], 600000 + NATIVE_WAIT_MARGIN_MS],
+    [{ project: 'demo', timeout_seconds: 5, ack_id: 'abc' }, ['wait', 'demo', '--timeout=5', '--ack-id=abc'], 5000 + NATIVE_WAIT_MARGIN_MS],
+  ];
+  for (const [args, expectedArgs, expectedDelay] of cases) {
+    const calls = [];
+    const delays = [];
+    const child = fakeChild();
+    const tools = buildNativeTools((options) => options, {
+      config: {},
+      env: { PATH: 'x' },
+      spawnImpl: (_command, argv) => {
+        calls.push(argv);
+        return child;
+      },
+    });
+    const wait = tools[1];
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    globalThis.setTimeout = (_fn, delay) => {
+      delays.push(delay);
+      return { fakeTimer: true };
+    };
+    globalThis.clearTimeout = () => {};
+    let promise;
+    try {
+      promise = wait.execute(args, {});
+    } finally {
+      globalThis.setTimeout = realSetTimeout;
+      globalThis.clearTimeout = realClearTimeout;
+    }
+    setImmediate(() => child.emit('close', 0, null));
+    assert.equal(await promise, '');
+    assert.deepEqual(calls[0].slice(1), expectedArgs);
+    assert.equal(delays[0], expectedDelay);
+  }
+  assert.equal(NATIVE_WAIT_DEFAULT_SECONDS, 20);
+  assert.equal(NATIVE_WAIT_MAX_SECONDS, 600);
+  assert.equal(NATIVE_WAIT_MARGIN_MS, 10000);
+  const tools = buildNativeTools((options) => options, { config: {} });
+  await assert.rejects(() => tools[1].execute({ project: 'demo', timeout_seconds: -1 }, {}), /不小于 0 的整数/);
+});
+
+test('runCoreCli reports stderr tail, missing python, timeout, and abort', async () => {
+  const base = { config: {}, args: ['wait', 'demo', '--timeout=0'], timeoutMs: 10000, env: { PATH: 'x' } };
+
+  const child = fakeChild();
+  const stderrText = `${'A'.repeat(3000)}${'B'.repeat(3000)}`;
+  const failed = runCoreCli({ ...base, spawnImpl: () => child });
+  setImmediate(() => {
+    child.stderr.emit('data', stderrText);
+    child.emit('close', 2, null);
+  });
+  await assert.rejects(() => failed, (error) => {
+    assert.equal(error.message.length, 2000);
+    assert.ok(error.message.startsWith('B'));
+    assert.equal(error.message.includes('A'), false);
+    return true;
+  });
+
+  const missing = fakeChild();
+  const notFound = runCoreCli({ ...base, spawnImpl: () => missing });
+  setImmediate(() => missing.emit('error', Object.assign(new Error('spawn python ENOENT'), { code: 'ENOENT' })));
+  await assert.rejects(() => notFound, /找不到 Python 解释器/);
+
+  const slow = fakeChild();
+  const timedOut = runCoreCli({ ...base, timeoutMs: 25, spawnImpl: () => slow });
+  await assert.rejects(() => timedOut, /超时/);
+  assert.equal(slow.killed, true);
+
+  const controller = new AbortController();
+  controller.abort();
+  let spawned = false;
+  await assert.rejects(
+    () => runCoreCli({ ...base, signal: controller.signal, spawnImpl: () => { spawned = true; return fakeChild(); } }),
+    (error) => error.name === 'AbortError',
+  );
+  assert.equal(spawned, false);
+
+  const controller2 = new AbortController();
+  const running = fakeChild();
+  const promise = runCoreCli({ ...base, signal: controller2.signal, spawnImpl: () => running });
+  controller2.abort();
+  await assert.rejects(() => promise, (error) => error.name === 'AbortError');
+  assert.equal(running.killed, true);
+  running.emit('close', 0, null);
+  await new Promise((resolve) => setImmediate(resolve));
+});
+
+test('runCoreCli rejects an oversized command line before spawning', async () => {
+  let spawned = false;
+  await assert.rejects(
+    () => runCoreCli({
+      config: {},
+      args: ['notify', '--task=t', '--status=done', '--summary=s', `--details=${'x'.repeat(40000)}`],
+      timeoutMs: 1000,
+      env: { PATH: 'x' },
+      spawnImpl: () => {
+        spawned = true;
+        return fakeChild();
+      },
+    }),
+    /命令参数过长.*缩短 details/,
+  );
+  assert.equal(spawned, false);
+});
+
+test('apply registers native tools only when nativeTools is on and disposes on unload', async () => {
+  const registered = [];
+  const logs = [];
+  let nativeCleanup = null;
+  const tools = {
+    register(tool) {
+      registered.push(tool.name);
+      return () => {
+        const index = registered.indexOf(tool.name);
+        if (index >= 0) registered.splice(index, 1);
+      };
+    },
+    get() { return undefined; },
+  };
+  const ctx = {
+    logger: { info(message) { logs.push(message); }, warn(message) { logs.push(message); } },
+    effect() {},
+    on() { return () => {}; },
+    inject(names, callback) {
+      if (!names.includes('tools')) return;
+      callback({
+        tools,
+        effect(fn) {
+          nativeCleanup = fn();
+          return () => {};
+        },
+      });
+    },
+  };
+  apply(ctx, Config({ enabled: false, nativeTools: true }), { importTools: async () => ({ defineTool: (options) => options }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(registered, ['notify', 'wait_instruction']);
+  assert.ok(logs.some((line) => line.includes('已注册原生工具')));
+  assert.equal(typeof nativeCleanup, 'function');
+  nativeCleanup();
+  assert.deepEqual(registered, []);
+});
+
+test('apply hot-toggles native tools and ignores stale async imports', async () => {
+  const registered = [];
+  const logs = [];
+  const listeners = [];
+  let nativeCleanup = null;
+  const tools = {
+    register(tool) {
+      registered.push(tool.name);
+      return () => {
+        const index = registered.indexOf(tool.name);
+        if (index >= 0) registered.splice(index, 1);
+      };
+    },
+    get() { return undefined; },
+  };
+  const ctx = {
+    logger: { info(message) { logs.push(message); }, warn(message) { logs.push(message); } },
+    effect() {},
+    on(event, listener) {
+      if (event === 'loader/volatile-update') listeners.push(listener);
+      return () => {};
+    },
+    inject(names, callback) {
+      if (!names.includes('tools')) return;
+      callback({ tools, effect(fn) { nativeCleanup = fn(); return () => {}; } });
+    },
+  };
+  const config = Config({ enabled: false, nativeTools: true });
+  const write = Symbol.for('cosmokit.volatile.write');
+  let resolveImport;
+  let importCalls = 0;
+  const importTools = () => {
+    importCalls += 1;
+    if (importCalls === 1) {
+      return new Promise((resolve) => {
+        resolveImport = resolve;
+      });
+    }
+    return Promise.resolve({ defineTool: (options) => options });
+  };
+  apply(ctx, config, { importTools });
+  assert.deepEqual(registered, []);
+  config.nativeTools[write](false);
+  for (const listener of listeners) listener([['nativeTools']]);
+  resolveImport({ defineTool: (options) => options });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(registered, []);
+  assert.equal(logs.some((line) => line.includes('已注册原生工具')), false);
+  config.nativeTools[write](true);
+  for (const listener of listeners) listener([['nativeTools']]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(registered, ['notify', 'wait_instruction']);
+  config.nativeTools[write](false);
+  for (const listener of listeners) listener([['nativeTools']]);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(registered, []);
+  if (typeof nativeCleanup === 'function') nativeCleanup();
+});
+
+test('apply rolls back a partial native tool registration', async () => {
+  const disposed = [];
+  const logs = [];
+  let attempts = 0;
+  const tools = {
+    register(tool) {
+      attempts += 1;
+      if (attempts === 2) throw new Error('duplicate tool name');
+      return () => disposed.push(tool.name);
+    },
+    get() { return undefined; },
+  };
+  const ctx = {
+    logger: { info(message) { logs.push(message); }, warn(message) { logs.push(message); } },
+    effect() {},
+    on() { return () => {}; },
+    inject(names, callback) {
+      if (names.includes('tools')) callback({ tools, effect(fn) { fn(); return () => {}; } });
+    },
+  };
+  apply(ctx, Config({ enabled: false, nativeTools: true }), { importTools: async () => ({ defineTool: (options) => options }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(disposed, ['notify']);
+  assert.ok(logs.some((line) => line.includes('注册原生工具失败') && line.includes('已跳过原生工具')));
+});
+
+test('apply warns about an MCP duplicate and about a missing tools API', async () => {
+  const logs = [];
+  const registered = [];
+  const tools = {
+    register(tool) {
+      registered.push(tool.name);
+      return () => {};
+    },
+    get(name) {
+      return name === 'mcp__agent-notify__notify' ? {} : undefined;
+    },
+  };
+  const ctx = {
+    logger: { info(message) { logs.push(message); }, warn(message) { logs.push(message); } },
+    effect() {},
+    on() { return () => {}; },
+    inject(names, callback) {
+      if (names.includes('tools')) callback({ tools, effect(fn) { fn(); return () => {}; } });
+    },
+  };
+  apply(ctx, Config({ enabled: false, nativeTools: true }), { importTools: async () => ({ defineTool: (options) => options }) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(registered, ['notify', 'wait_instruction']);
+  assert.ok(logs.some((line) => line.includes('检测到 agent-notify MCP 连接器仍在提供同名工具')));
+
+  const logs2 = [];
+  const registered2 = [];
+  const ctx2 = {
+    logger: { info(message) { logs2.push(message); }, warn(message) { logs2.push(message); } },
+    effect() {},
+    on() { return () => {}; },
+    inject(names, callback) {
+      if (names.includes('tools')) {
+        callback({
+          tools: {
+            register(tool) {
+              registered2.push(tool.name);
+              return () => {};
+            },
+          },
+          effect(fn) { fn(); return () => {}; },
+        });
+      }
+    },
+  };
+  apply(ctx2, Config({ enabled: false, nativeTools: true }), { importTools: async () => ({}) });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(registered2, []);
+  assert.ok(logs2.some((line) => line.includes('不提供兼容的 tools API')));
+});
+
+test('apply does not register native tools when nativeTools is off or tools service is missing', async () => {
+  let imported = 0;
+  const registered = [];
+  const ctx = {
+    logger: { info() {}, warn() {} },
+    effect() {},
+    on() { return () => {}; },
+    inject(names, callback) {
+      if (names.includes('tools')) {
+        callback({
+          tools: {
+            register(tool) {
+              registered.push(tool.name);
+              return () => {};
+            },
+          },
+          effect(fn) { fn(); return () => {}; },
+        });
+      }
+    },
+  };
+  apply(ctx, Config({ enabled: false, nativeTools: false }), {
+    importTools: async () => {
+      imported += 1;
+      return { defineTool: (options) => options };
+    },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(imported, 0);
+  assert.deepEqual(registered, []);
+
+  let imported2 = 0;
+  const ctx2 = {
+    logger: { info() {}, warn() {} },
+    effect() {},
+    on() { return () => {}; },
+    inject() {},
+  };
+  apply(ctx2, Config({ enabled: false, nativeTools: true }), {
+    importTools: async () => {
+      imported2 += 1;
+      return { defineTool: (options) => options };
+    },
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(imported2, 0);
 });

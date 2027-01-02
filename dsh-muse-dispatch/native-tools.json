@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "tools": [
+    {
+      "name": "notify",
+      "description": "向外部接收方发送任务通知（邮件）。可选 project 存档到项目日志并返回通知编号；同项目/任务/状态 5 分钟内重复调用会被拒绝。勿写入密钥或账号。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "task": { "type": "string", "description": "任务名（必填）" },
+          "status": {
+            "type": "string",
+            "enum": ["done", "blocked", "failed", "question"],
+            "description": "任务状态（必填）：done / blocked / failed / question"
+          },
+          "summary": { "type": "string", "description": "做了什么 / 卡在哪 / 失败原因（必填）" },
+          "source": { "type": "string", "description": "可选：来源项目或 agent" },
+          "details": { "type": "string", "description": "可选：测试结果、提交号等" },
+          "risk": { "type": "string", "description": "可选：未完成项与风险" },
+          "next": { "type": "string", "description": "可选：下一步建议" },
+          "project": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$",
+            "description": "可选：项目标识，用于存档与限流"
+          }
+        },
+        "required": ["task", "status", "summary"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "wait_instruction",
+      "description": "等待项目指令：有则立即返回，否则至多等 20 秒（上限 600）。新协作流程不等待，请传 timeout_seconds=0 只领取不等待。instruction 执行后带 ack_id；wait_user/stop 返回即停，无需 ack。同 id 只执行一次；reply_to 不符即停；超时不自动重试。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "project": {
+            "type": "string",
+            "pattern": "^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$",
+            "description": "项目标识（必填）：小写字母、数字、下划线或连字符，1–64 位"
+          },
+          "timeout_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 600,
+            "default": 20,
+            "description": "本次最多等待秒数；新协作流程传 0 只领取不等待；超过 600 按 600 处理"
+          },
+          "ack_id": {
+            "type": "string",
+            "description": "可选：确认已执行的指令 ID（幂等）"
+          }
+        },
+        "required": ["project"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

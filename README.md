@@ -4,12 +4,12 @@
 
 Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：当 AI agent 完成任务、卡住、失败或需要人确认时，可以通过邮件把结果主动通知到外部收件人；项目负责人也可以通过本地指令通道给 agent 下达下一步指令，不必等人传话。
 
-当前版本为 **0.8.0**。它提供两个 MCP 工具：
+当前版本为 **0.9.0**。它提供两个工具：可像以前一样通过 MCP 连接器挂载，v0.9.0 起也可由伴随插件 `dsh-muse-dispatch` 直接注册为 DeepSeek Harness 原生工具（`notify` 与 `wait_instruction`）：
 
 - `notify`：发送邮件通知；可选绑定已登记项目，写入项目存档并返回通知编号。
 - `wait_instruction`：领取已登记项目的下一条负责人指令（新协作流程用 `timeout_seconds=0` 非阻塞领取），并用 `ack_id` 确认已执行的指令；仍保留阻塞等待能力（默认 20 秒）。
 
-0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件（当时名为 `dsh-agent-notify`），用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令；0.6.0 将 `wait_instruction` 的默认等待从 240 秒改为 20 秒（上限 600 秒与显式 `timeout_seconds` 不变，CLI `wait`、`doctor` 提醒与协作协议同步，配合唤醒插件可让空闲会话被直接叫醒）；0.7.0 将伴随插件改名为 `dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，行 id `muse-dispatch`，路由 `/muse-dispatch/...`，运行时状态目录 `.dsh-muse-dispatch/`），核心与插件统一版本 0.7.0，并新增 `migrate-dsh-plugin` 子命令，用于把 DSH profile 从旧插件平滑迁移到新插件；0.8.0 改为「`notify` 回报后停下、不等待/不续等，新指令由 `dsh-muse-dispatch` 唤醒插件触发后用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取正文」的协作流程，协议模板、唤醒/积压文案、工具说明、`doctor` 提醒与文档同步，核心与插件统一版本 0.8.0（`wait_instruction` 的阻塞等待与默认 20 秒保留给人工/兼容用途）。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
+0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件（当时名为 `dsh-agent-notify`），用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令；0.6.0 将 `wait_instruction` 的默认等待从 240 秒改为 20 秒（上限 600 秒与显式 `timeout_seconds` 不变，CLI `wait`、`doctor` 提醒与协作协议同步，配合唤醒插件可让空闲会话被直接叫醒）；0.7.0 将伴随插件改名为 `dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，行 id `muse-dispatch`，路由 `/muse-dispatch/...`，运行时状态目录 `.dsh-muse-dispatch/`），核心与插件统一版本 0.7.0，并新增 `migrate-dsh-plugin` 子命令，用于把 DSH profile 从旧插件平滑迁移到新插件；0.8.0 改为「`notify` 回报后停下、不等待/不续等，新指令由 `dsh-muse-dispatch` 唤醒插件触发后用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取正文」的协作流程，协议模板、唤醒/积压文案、工具说明、`doctor` 提醒与文档同步，核心与插件统一版本 0.8.0（`wait_instruction` 的阻塞等待与默认 20 秒保留给人工/兼容用途）；0.9.0 为伴随插件新增原生工具注册（`nativeTools`）：插件直接把 `notify` 与 `wait_instruction` 注册为 DeepSeek Harness 原生工具，无需再手动添加 MCP 连接器；插件 Config 默认 `nativeTools: false` 保持升级行为不变，新装模板 `cordis.patch.yml` 默认 `nativeTools: true`（唤醒监控仍需在设置页配置数据目录并启用），核心与插件统一版本 0.9.0。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
 
 ## 适用场景
 
@@ -280,6 +280,17 @@ python agent_notify.py unregister my-project
 
 修改 `agent_notify.py` 后，DeepSeek Harness 可能仍使用已启动的旧进程。请先在连接器页面停用再重新启用 `agent-notify`，然后确认工具列表和参数已经更新。
 
+### 原生工具注册（v0.9.0）
+
+v0.9.0 起，伴随插件 `dsh-muse-dispatch` 在配置 `nativeTools: true` 时，会通过 DSH 的 `tools` 服务直接注册 `notify` 与 `wait_instruction` 两个原生工具（工具清单在 `dsh-muse-dispatch/native-tools.json`，实现为调用核心 CLI，参数、返回文本与 MCP 工具一致）。此时 DSH 会话里直接出现 `notify` 与 `wait_instruction`，不再需要手动添加 `agent-notify` MCP 连接器；其他 MCP 客户端仍需按上一节手动挂载核心 MCP server。
+
+- **新装默认开启**：插件包自带的 `cordis.patch.yml` 模板设 `nativeTools: true`，安装插件后即注册原生工具（插件的唤醒监控仍默认关闭，需要在设置页配置数据目录并启用）。原生工具注册由 `nativeTools` 控制，与唤醒监控的启用/暂停开关相互独立。
+- **升级用户默认不变**：插件配置 schema 中 `nativeTools` 默认为 `false`；已安装用户升级后不会自动注册原生工具，行为与 v0.8.0 相同。要启用，在 profile 的 `cordis.patch.yml` 中给 `muse-dispatch` 覆盖条目的 `config` 加上 `nativeTools: true`（或在设置页保存一次后编辑该覆盖条目），保存并重载插件后生效。
+- **与 MCP 连接器并存**：若仍保留 `agent-notify` MCP 连接器，会话里会同时看到 `mcp__agent-notify__notify` / `mcp__agent-notify__wait_instruction` 与原生 `notify` / `wait_instruction`。两者底层调用同一核心、共享同一数据目录与状态，但工具重复会占用提示并可能让模型重复调用；插件注册后会尽力检查 `mcp__agent-notify__notify` 是否存在，若存在会记录警告 `检测到 agent-notify MCP 连接器仍在提供同名工具；建议停用它以免重复。` 建议二选一：启用原生工具后停用 MCP 连接器。
+- **可见范围**：原生工具只对加载了本插件且 `nativeTools` 开启的 DSH 宿主会话可见；它们不是 MCP 工具，不出现在其他 MCP 客户端中。
+- **超时与取消**：原生 `notify` 的硬超时为 120 秒；原生 `wait_instruction` 的声明超时为 610 秒（`timeout_seconds` 上限 600 秒 + 10 秒余量），`timeout_seconds` 默认仍为 20 秒，传 `0` 只领取不等待，超过 600 按 600 处理。调用取消（`exec.signal`）或插件卸载/停用时会终止正在运行的核心子进程。
+- **兼容性**：需要 DSH 提供兼容的 `tools` 服务与 `@deepseek-ai/dsh-tools` 的 `defineTool`（本机在 0.4.0-rc.2 验收）；缺失或版本不兼容时插件记录警告 `nativeTools 已开启，但当前 DSH 版本不提供兼容的 tools API；原生工具未注册。` 并降级，其余功能（唤醒、设置页）继续工作。
+
 ### 客户端工具超时设置
 
 新协作流程（v0.8.0）不等待：唤醒后传 `timeout_seconds=0` 非阻塞领取，立即返回指令或 `{"status":"timeout"}`，不会触发客户端超时。`wait_instruction` 仍保留阻塞等待能力：默认等待 20 秒，最长可传入 600 秒。DeepSeek Harness 的 MCP 连接器默认每次工具调用只等 60,000 毫秒（60 秒），默认的 20 秒已在这个范围内，不会再被默认客户端超时掐断。只有显式传入更长的 `timeout_seconds`（例如 240 秒或 600 秒）时，才需要把 DSH 对这个 MCP 服务器的工具调用超时设为大于 600 秒，例如 `660000` 毫秒。
@@ -319,19 +330,19 @@ python agent_notify.py unregister my-project
 
 `dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，v0.7.0 起由 `dsh-agent-notify` 改名而来）是 v0.4.0 新增、v0.4.1 与 v0.5.0 完善的 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取；同时用暂停开关、控制抑制、启动积压与窗口预算避免打扰。v0.5.0 起，同一个设置页还可读取、保存核心 `config.json` 的邮件设置并发起测试发信。v0.8.0 起，唤醒消息提示会话用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取指令正文，执行完用 `notify` 回报后停下，不再在会话里等待下一条指令。它专供 Muse 派活给 DSH 使用：Muse 通过专属邮箱接收通知并派发指令，DSH 在本机执行；它不替代核心 Agent Notify，也不需要其他 MCP 客户端安装。
 
-它是 DSH 的伴随插件，不是新的 MCP server，也不替代上一节的核心 MCP server。只使用其他 MCP 客户端，或者不需要自动唤醒时，可以完全不安装它。插件默认关闭。
+它是 DSH 的伴随插件，不是新的 MCP server，也不替代上一节的核心 MCP server。v0.9.0 起它还可在 DSH 内直接注册 `notify` 与 `wait_instruction` 原生工具（`nativeTools`），启用后不必再手动添加 MCP 连接器；其他 MCP 客户端仍需核心 MCP server。只使用其他 MCP 客户端、且不需要自动唤醒时，可以完全不安装它。插件默认关闭（唤醒监控）；新装模板的 `nativeTools` 默认开启。
 
 要求：
 
 - DeepSeek Harness 0.4.x；本机实际验收使用的是 **0.4.0-rc.2**。它依赖 DSH 的插件包和 `sessionController` 接口，其他 DSH 版本或其他 MCP 客户端不保证可用。
 - 已在核心 Agent Notify 中登记项目，并有一个可以接收消息的现有 DSH 会话。插件不会创建会话。
-- 运行时只用 Node 内置模块和 DSH 自带的 `@deepseek-ai/schemastery`（由 DSH 宿主提供，无需另行安装第三方依赖）。
+- 运行时只用 Node 内置模块和 DSH 自带的 `@deepseek-ai/schemastery`（由 DSH 宿主提供，无需另行安装第三方依赖）；启用原生工具时还会使用 DSH 自带的 `@deepseek-ai/dsh-tools` 与 `tools` 服务（均为 DSH 宿主提供，`peerDependencies` 声明，无需另行安装第三方依赖）。
 
 ### 1. 安装插件
 
 1. 确认已按前面的步骤克隆并配置 Agent Notify；插件就在仓库的 `dsh-muse-dispatch` 子目录。
 2. 打开 DeepSeek Harness 的“插件”页面，点击“添加插件”，选择本地目录 `agent-notify\dsh-muse-dispatch` 并完成安装。不同 DSH 版本的界面入口可能略有差异，也可以使用该版本 DSH 提供的本地插件安装方式。
-3. 已安装列表里应出现“Muse派活”（包名 `dsh-muse-dispatch`，英文显示名 Muse Dispatch）。它默认不启用。
+3. 已安装列表里应出现“Muse派活”（包名 `dsh-muse-dispatch`，英文显示名 Muse Dispatch）。它默认不启用唤醒监控；新装模板已设 `nativeTools: true`，装完即注册原生工具（见上文「原生工具注册」）。
 4. 从旧版 `dsh-agent-notify`（v0.5.0 及以前）升级时，按下面的“从旧版升级”操作。
 
 #### 从旧版 `dsh-agent-notify` 升级（v0.7.0）
@@ -360,9 +371,9 @@ python agent_notify.py unregister my-project
 - **数据目录**：核心 Agent Notify 数据目录的绝对路径（`AGENT_NOTIFY_DATA_DIR`、配置里的 `data_dir`，或默认的 `~/agent-notify-data`）；**不是** `config.json` 所在目录。页面只读取 `<dataDir>/projects.json` 里的已登记项目名称。
 - **项目 ↔ 会话映射**：项目名可从“已登记项目”清单点击填入，也可手动输入（小写字母、数字、下划线或连字符，1–64 位，首尾为字母或数字；未登记的名字会提示但不阻止保存，稍后登记即可生效）；会话可从当前 DSH 会话列表选择（显示标题与 Session ID），也可手动粘贴 Session ID（非空、不超过 512 个字符、不含控制字符）。一个会话只能映射一个项目，保存时会拦截与其他项目重复的会话；同一项目名重复添加也会被拦截，已有条目用“编辑”修改；删除需要确认。
 - **保存即热生效**：开关、数据目录与映射的修改直接应用到运行中的插件，无需禁用再启用或重新加载 DSH；保存被拒绝（如版本冲突）时页面会提示。
-- 设置由 DSH 写入当前 profile 的 Cordis patch，写入的是 `- id: muse-dispatch` 的覆盖条目（`name: 'dsh-muse-dispatch'`）。手写的同名 `- insert:` 条目会与插件包自带的默认条目重复，设置页能显示但保存会被 DSH 拒绝（`settings/rejected ... is overridden by a home patch or command-line overlay`）；把它改成覆盖条目即可。也可以继续手写覆盖条目（`enabled`、`paused`、`dataDir`、`projects`），但推荐使用设置页。旧版 `agent-notify-wake` / `dsh-agent-notify` 的覆盖条目用 `migrate-dsh-plugin` 迁移（见上文）。
+- 设置由 DSH 写入当前 profile 的 Cordis patch，写入的是 `- id: muse-dispatch` 的覆盖条目（`name: 'dsh-muse-dispatch'`）。手写的同名 `- insert:` 条目会与插件包自带的默认条目重复，设置页能显示但保存会被 DSH 拒绝（`settings/rejected ... is overridden by a home patch or command-line overlay`）；把它改成覆盖条目即可。也可以继续手写覆盖条目（`enabled`、`paused`、`nativeTools`、`dataDir`、`projects`），但推荐使用设置页。旧版 `agent-notify-wake` / `dsh-agent-notify` 的覆盖条目用 `migrate-dsh-plugin` 迁移（见上文）。
 - `projects` 的键是小写项目名，且必须已在核心登记；值是现有 DSH 会话 id。多个项目独立检查。没有可用映射或映射冲突时不会唤醒任何人，并记录可见警告。
-- 核心 MCP 连接器仍须保持可用，真正的领取由 `wait_instruction`（`timeout_seconds=0` 非阻塞）完成。
+- 核心工具仍须可用：可用 v0.9.0 的原生工具（`nativeTools: true`），或保留核心 MCP 连接器；真正的领取由 `wait_instruction`（`timeout_seconds=0` 非阻塞）完成。
 
 #### 邮件通知设置（v0.5.0）
 
@@ -404,6 +415,8 @@ v0.6.0 在同一 Windows、时区 +09:00 环境做了隔离实测：临时 `AGEN
 v0.7.0 改名验收（隔离）：在临时 DSH home 与临时 profile 中模拟旧版 profile（`package.json` 依赖 `link:` 旧目录、bundles 含旧包名、`cordis.patch.yml` 含旧覆盖条目与项目映射、旧 `.dsh-agent-notify/wake-state.json`），`migrate-dsh-plugin` 预演不写任何文件、不新增备份；`--apply` 后依赖键与链接路径、bundle、覆盖条目 id/name 均改为新名，`config` 与映射原样保留，旧条目备份为 `*.bak-<时间戳>`，旧状态复制到 `.dsh-muse-dispatch/wake-state.json` 且旧文件保留；再次运行报告“没有需要迁移的改动”且不新增备份；含旧行 id 的 `insert` 条目、home patch 冲突、同名依赖版本冲突均中止提示。Python 测试 187 项、Node 测试 46 项通过；全程未读取真实 `config.json`、未改动真实 profile 与映射。真实 profile 的迁移另行按上文步骤执行。
 
 v0.8.0 新等待机制验收（隔离）：使用临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG`（不存在）与临时登记项目 `accept-flow`（临时路径）；核对新生成的 `AGENTS.md` 协议片段包含“`notify` 后停下、不要调用 `wait_instruction` 等待、不要续等或轮询、保持停下”与“`wait_instruction`（`timeout_seconds=0`）非阻塞领取/确认”；写入两条 `instruction` 后，`wait_instruction` 传 `timeout_seconds=0` 立即返回第一条正文（`status: ok`，不阻塞），未 ack 时再次调用返回同一条 pending；带 `ack_id` 且 `timeout_seconds=0` 调用一次完成确认并返回第二条正文，不丢指令；再次带 `ack_id` 且无后续指令立即返回 `{"status":"timeout"}`；`state.json` 的 `consumed_ids` 含两条、`pending` 清空；随后再调用 `timeout_seconds=0` 立即返回 `timeout`（无轮询）。默认等待仍为 20 秒（工具 schema 默认值 20）。Python 测试 188 项、Node 测试 46 项通过；未读取真实 `config.json`、未改动真实数据目录与映射，临时资产已清理。
+
+v0.9.0 原生工具验收（隔离）：在临时 DSH home/profile（复制现有 profile 并启用 `nativeTools: true`）、临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG`（配假 SMTP `127.0.0.1:2526`）与临时登记项目 `tmp-native` 下启动隔离的 DSH 桌面实例（独立 user-data 目录）；隔离会话的模型直接调用原生 `wait_instruction`（`project=tmp-native`、`timeout_seconds=0`）并返回 `{"status":"timeout"}`，直接调用原生 `notify`（`project=tmp-native`、`task=native-tool-smoke`、`status=done`）返回通知编号 `20270102-142212-a791a3`，假 SMTP 收到该邮件（`tmp-native/log.md` 与 `state.json` 的限流记录同步写入）。Python 测试 189 项、Node 测试 61 项通过；全程未读取真实 `config.json`，未改动真实 profile 配置与映射；真实数据目录仅由运行中的真实实例自身正常更新 wake-state（验收未写入）。隔离实例已停止，临时资产已清理。
 
 要停用插件，在 DSH 插件页关闭它的开关或打开暂停开关即可；要移除，选卸载/删除插件并确认 profile 中不再有 `muse-dispatch` 配置。删除插件不会删除核心项目数据。
 
@@ -561,7 +574,7 @@ python -m unittest discover -s tests -v
 node --test dsh-muse-dispatch/tests/dsh_muse_dispatch.test.mjs
 ```
 
-本机已实测的命令与版本：`python` 3.12.4、`py` 3.14.0 和 DSH 自带 Node v24.22.3；安装后请以自己环境的版本为准。Python 核心测试共 **187** 项，可选插件另有 **46** 项 Node 测试；使用模拟 SMTP、模拟会话控制器和临时数据目录，不会真实发送邮件或打扰真实会话。
+本机已实测的命令与版本：`python` 3.12.4、`py` 3.14.0 和 DSH 自带 Node v24.22.3；安装后请以自己环境的版本为准。Python 核心测试共 **189** 项，可选插件另有 **61** 项 Node 测试；使用模拟 SMTP、模拟会话控制器和临时数据目录，不会真实发送邮件或打扰真实会话。
 
 如果系统 PATH 中没有 `node`，可以使用 DSH 安装目录中的 Node，例如：
 
@@ -579,8 +592,9 @@ Python 核心测试覆盖：
 - 0.6.0 的默认等待 20 秒：常量、MCP 工具 schema 默认值与描述、`_validate_wait_arguments` 缺省值、CLI `wait` 默认与帮助、缺省执行路径读取常量，以及 `tools/list` 快照、`doctor` 提醒与协议模板标记同步。
 - 0.7.0 的 `migrate-dsh-plugin`：`package.json` 依赖键/`link:` 路径/`bundles` 迁移与冲突处理，`cordis.patch.yml` 旧覆盖条目改写与 config 原样保留、旧新条目合并去重（两种顺序）、insert 含插件行 id 与 home patch 冲突中止，dry-run 不写文件、`--apply` 备份与原子写入、CRLF/BOM 保留、旧 wake-state 复制与冲突跳过、幂等、CLI 参数与不依赖 `config.json`。
 - 0.8.0 的「回报后停下、唤醒后非阻塞领取」流程：协议模板新文案（含 `timeout_seconds=0`、`notify` 后停下、不续等/不轮询、`ack_id` 确认）、`tools/list` 快照更新、`doctor` 提醒与工具描述同步；`wait_instruction(timeout_seconds=0)` 立即返回指令或 timeout；`ack_id` 确认时扫描到下一条 `instruction` 一并返回、不丢失。
+- 0.9.0 的版本号断言（0.9.0）：核心 MCP 工具 schema/描述、默认等待 20 秒、`doctor` 标记、`tools/list` 快照与协议模板保持兼容（原生工具注册在插件侧由 Node 测试覆盖）。
 
-`dsh-muse-dispatch` 的 46 项 Node 测试覆盖：
+`dsh-muse-dispatch` 的 61 项 Node 测试覆盖：
 
 - 配置默认关闭与 `paused` 默认值、`dataDir`/项目名/会话 ID 校验、冲突映射禁用与无映射警告、严格校验（设置页使用）；
 - 未领取指令收集、过期/已领取/非法行过滤、半行与 CRLF、损坏状态和文件读取错误；
@@ -593,6 +607,7 @@ Python 核心测试覆盖：
 - 邮件设置读取（授权码只返回 `passwordSet`、不回显、保留未知键、缺失时回退 Gmail 默认）、保存校验与保留未知键、损坏 JSON 拒绝覆盖、`data_dir` 不一致提示；
 - `/muse-dispatch/email` 与 `/muse-dispatch/email/test` 的同源、`Content-Type`、请求体大小上限与鉴权；`test-mail` 调用不把授权码放入命令行或环境变量、`PYTHONIOENCODING=utf-8`；
 - 包清单（`./client` 导出、`dsh.client` 声明、暂停开关、无第三方依赖）与客户端邮件区渲染。
+- 原生工具（v0.9.0）：`native-tools.json` 元数据与参数/输出 schema、`buildNativeTools` 生成的两个工具、与真实 `@deepseek-ai/dsh-tools` `defineTool` 的兼容性、`runCoreCli` 的安全参数/环境/取消/超时/超长命令行、原生 `notify` 字段透传与 120 秒硬超时、原生 `wait_instruction` 默认/零/上限/`ack_id`/610 秒声明超时、`nativeTools` 配置校验与 `apply` 注入 `tools` 服务、热开关/卸载释放/部分注册回滚、与 `mcp__agent-notify__notify` 并存重复告警、缺失 tools API 时降级且插件其余功能继续。
 
 ## 实测记录（2027-01-02）
 

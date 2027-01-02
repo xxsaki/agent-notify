@@ -2,6 +2,22 @@
 
 本项目采用语义化版本号。以下记录从 0.1.0 开始。
 
+## [0.9.0] - 2027-01-02
+
+### 变更
+
+- `dsh-muse-dispatch` 新增原生工具注册（配置项 `nativeTools`）：插件加载后经 DSH 的 `tools` 服务注册 `notify` 与 `wait_instruction` 两个原生工具，会话中直接可见，无需再手动添加 `agent-notify` MCP 连接器；工具清单集中在 `dsh-muse-dispatch/native-tools.json`（单一来源），实现为以安全参数（`--option=value`、`shell: false`）调用核心 CLI，参数与返回文本与 MCP 工具一致。
+- 原生 `notify` 字段透传（`task`/`status`/`summary` 必填，`project`/`source`/`details`/`risk`/`next` 可选），硬超时 120 秒；原生 `wait_instruction` 映射 `project`、`timeout_seconds`（默认 20，`0` 只领取不等待，上限 600 截断）、`ack_id`，声明超时 610 秒（`timeout_seconds` 上限 + 10 秒余量）；调用取消（`exec.signal`）或插件卸载/停用会终止正在运行的核心子进程；超出上限的命令行在启动前被拒绝。
+- 原生工具注册由 `nativeTools` 控制，与唤醒监控的启用/暂停开关相互独立：`loader/volatile-update` 时热切换（先释放旧注册与活动子进程再按新配置注册），部分注册失败回滚已注册工具并告警，注册成功记录 `已注册原生工具：notify、wait_instruction。`；与 MCP 连接器并存时尽力检查 `mcp__agent-notify__notify` 并告警建议停用 MCP；缺失兼容 `tools` 服务或 `defineTool` 时记录告警并降级，唤醒与设置页继续工作。
+- 配置默认值：插件 Config schema 中 `nativeTools` 默认为 `false`（升级用户行为不变，保持 v0.8.0 兼容）；插件包自带的 `cordis.patch.yml` 模板设为 `true`（新装默认开启原生工具，唤醒监控仍默认关闭）。`package.json` 增加 `peerDependencies` `"@deepseek-ai/dsh-tools": "0.4.0-rc.2"`，`files` 增加 `native-tools.json`。
+- 核心与插件版本统一为 `0.9.0`；核心 `wait_instruction` 的阻塞等待、默认 20 秒、唤醒抑制、积压、预算与去重规则不变；`wake-state.json` schema 仍为 `version: 1`。
+- `README.md`、`README.en.md`、插件 `README.md` 同步新增「原生工具注册（v0.9.0）」说明（默认值、升级启用方式、与 MCP 并存、可见范围、超时与取消、兼容性）及版本历史与验收记录。
+
+### 测试与验收
+
+- Python 测试 189 项通过（版本断言更新为 0.9.0，MCP 工具 schema、`tools/list` 快照、`doctor` 与协议模板保持兼容）；Node 测试从 46 项增至 61 项通过（新增原生工具元数据与 schema、`buildNativeTools`、真实 `defineTool` 兼容、`runCoreCli` 参数/环境/取消/超时/超长命令行、原生 notify 字段透传与 120 秒硬超时、原生 wait 默认/零/上限/`ack_id`/610 秒声明超时、`nativeTools` 配置校验与 `apply` 注入 `tools` 服务、热开关/卸载释放/部分注册回滚、与 MCP 并存重复告警、缺失 tools API 降级）。
+- 隔离验收（临时 DSH home/profile 启用 `nativeTools: true`、临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG` 配假 SMTP `127.0.0.1:2526`、临时登记项目 `tmp-native`、独立 user-data 目录启动隔离实例）：隔离会话模型直接调用原生 `wait_instruction`（`timeout_seconds=0`）返回 `{"status":"timeout"}`，直接调用原生 `notify` 返回通知编号 `20270102-142212-a791a3`，假 SMTP 收到该邮件，临时项目 `log.md` 与 `state.json` 限流记录同步写入。全程未读取真实 `config.json`、未改动真实 profile 配置与映射；真实数据目录仅由运行中的真实实例自身正常更新 wake-state（验收未写入）；隔离实例已停止、临时资产已清理。真实 profile 启用 `nativeTools` 需另行放行。
+
 ## [0.8.0] - 2027-01-02
 
 ### 变更

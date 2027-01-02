@@ -1,4 +1,4 @@
-"""Agent Notify v0.8.0 的单元测试、CLI 与协议集成测试。
+"""Agent Notify v0.9.0 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -102,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.8.0")
+        self.assertEqual(an.__version__, "0.9.0")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -136,6 +136,23 @@ class ParameterAndCompositionTests(unittest.TestCase):
                 "pattern"
             ],
             an.PROJECT_PATTERN.pattern,
+        )
+
+    def test_native_tool_specs_match_core(self) -> None:
+        spec_path = (
+            Path(__file__).resolve().parent.parent
+            / "dsh-muse-dispatch"
+            / "native-tools.json"
+        )
+        spec = json.loads(spec_path.read_text(encoding="utf-8"))
+        self.assertEqual(spec["version"], 1)
+        by_name = {tool["name"]: tool for tool in spec["tools"]}
+        self.assertEqual(
+            by_name,
+            {
+                an.TOOL_DEFINITION["name"]: an.TOOL_DEFINITION,
+                an.WAIT_TOOL_DEFINITION["name"]: an.WAIT_TOOL_DEFINITION,
+            },
         )
 
     def test_every_required_field_missing_is_reported(self) -> None:
@@ -983,7 +1000,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.8.0"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.9.0"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1247,7 +1264,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.8.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.9.0")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -3465,7 +3482,7 @@ class V03DoctorCoverageTests(TemporaryProjectMixin):
             "660000",
             "notify",
             "wait_instruction",
-            "0.8.0",
+            "0.9.0",
         ):
             self.assertIn(marker, report)
 

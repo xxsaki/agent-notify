@@ -31,6 +31,7 @@ export const inject = ['sessionController'];
 export const Config = z.object({
   enabled: z.boolean().default(false).volatile(),
   paused: z.boolean().default(false).volatile(),
+  nativeTools: z.boolean().default(false).volatile(),
   dataDir: z.string().default('').volatile(),
   projects: z.dict(z.object({ sessionId: z.string().required() })).default({}).volatile(),
   coreConfigPath: z.string().default('').volatile(),
@@ -45,6 +46,17 @@ export const WAKE_WINDOW_MS = 10 * 60 * 1000;
 export const MAX_WAKES_PER_WINDOW = 3;
 export const WAKE_STATE_DIR = '.dsh-muse-dispatch';
 export const WAKE_STATE_FILE = 'wake-state.json';
+export const NATIVE_TOOL_NAMES = Object.freeze(['notify', 'wait_instruction']);
+export const NATIVE_NOTIFY_TIMEOUT_MS = 120_000;
+export const NATIVE_WAIT_MAX_TIMEOUT_MS = 610_000;
+export const NATIVE_WAIT_MARGIN_MS = 10_000;
+export const NATIVE_WAIT_DEFAULT_SECONDS = 20;
+export const NATIVE_WAIT_MAX_SECONDS = 600;
+const MAX_COMMAND_LINE_CHARS = 30_000;
+const MAX_ERROR_TAIL_CHARS = 2000;
+const NATIVE_TOOLS_SPEC = JSON.parse(
+  fs.readFileSync(new URL('./native-tools.json', import.meta.url), 'utf8'),
+);
 
 const NOTICE_RATE_LIMIT_MS = 60_000;
 
@@ -77,6 +89,7 @@ const EMAIL_JSON_HEADERS = {
  * @typedef {object} NormalizedConfig
  * @property {boolean} active
  * @property {boolean} [paused]
+ * @property {boolean} [nativeTools]
  * @property {string} [dataDir]
  * @property {ProjectMapping[]} [projects]
  */
@@ -172,6 +185,11 @@ export function normalizeConfig(raw, log = () => {}) {
     log('warn', '配置无效：enabled 必须是布尔值；插件不激活。');
     return { active: false };
   }
+  const nativeTools = raw.nativeTools ?? false;
+  if (typeof nativeTools !== 'boolean') {
+    log('warn', '配置无效：nativeTools 必须是布尔值；插件不激活。');
+    return { active: false };
+  }
   if (!enabled) {
     return { active: false };
   }
@@ -236,6 +254,7 @@ export function normalizeConfig(raw, log = () => {}) {
 
   return {
     active: true,
+    nativeTools,
     dataDir: path.resolve(dataDir),
     projects,
   };
@@ -248,7 +267,7 @@ export function normalizeConfig(raw, log = () => {}) {
  * silently drop a mapping or disable the wake monitor.
  *
  * @param {any} raw
- * @returns {{ ok: true, active: boolean, paused: boolean, dataDir: string, projects: ProjectMapping[] } | { ok: false, error: string }}
+ * @returns {{ ok: true, active: boolean, paused: boolean, nativeTools: boolean, dataDir: string, projects: ProjectMapping[] } | { ok: false, error: string }}
  */
 export function validateConfig(raw) {
   if (!isRecord(raw)) {
@@ -262,8 +281,12 @@ export function validateConfig(raw) {
   if (typeof paused !== 'boolean') {
     return { ok: false, error: '配置无效：paused 必须是布尔值。' };
   }
+  const nativeTools = raw.nativeTools ?? false;
+  if (typeof nativeTools !== 'boolean') {
+    return { ok: false, error: '配置无效：nativeTools 必须是布尔值。' };
+  }
   if (!enabled) {
-    return { ok: true, active: false, paused, dataDir: '', projects: [] };
+    return { ok: true, active: false, paused, nativeTools, dataDir: '', projects: [] };
   }
 
   const dataDir = raw.dataDir;
@@ -309,7 +332,7 @@ export function validateConfig(raw) {
     projects.push({ project, sessionId: mapping.sessionId });
   }
 
-  return { ok: true, active: true, paused, dataDir: path.resolve(dataDir), projects };
+  return { ok: true, active: true, paused, nativeTools, dataDir: path.resolve(dataDir), projects };
 }
 
 /**
@@ -338,6 +361,7 @@ function readLiveConfig(config) {
   return {
     enabled: configField(config, 'enabled'),
     paused: configField(config, 'paused'),
+    nativeTools: configField(config, 'nativeTools'),
     dataDir: configField(config, 'dataDir'),
     projects: configField(config, 'projects'),
     coreConfigPath: configField(config, 'coreConfigPath'),
@@ -1814,12 +1838,298 @@ export class WakeMonitor {
 }
 
 /**
+ * Native tool descriptions and parameters are kept in native-tools.json so
+ * that the plugin and the core share one list. The Python test suite compares
+ * this list with the core's TOOL_DEFINITION / WAIT_TOOL_DEFINITION.
+ *
+ * @returns {{ version: number, tools: Array<{ name: string, description: string, inputSchema: any }> }}
+ */
+export function readNativeToolsSpec() {
+  return NATIVE_TOOLS_SPEC;
+}
+
+/**
+ * Convert the core's JSON Schema inputSchema into the parameter DSL accepted
+ * by defineTool. defineTool supports type, description, default, enum and
+ * required; constraints such as pattern/minimum/maximum are enforced by the
+ * core CLI and are intentionally omitted here.
+ *
+ * @param {any} inputSchema
+ */
+export function nativeToolParameters(inputSchema) {
+  /** @type {Record<string, any>} */
+  const parameters = {};
+  const required = new Set(Array.isArray(inputSchema?.required) ? inputSchema.required : []);
+  const properties = isRecord(inputSchema?.properties) ? inputSchema.properties : {};
+  for (const [key, spec] of Object.entries(properties)) {
+    if (!isRecord(spec)) continue;
+    /** @type {Record<string, any>} */
+    const parameter = { type: spec.type };
+    if (spec.description !== undefined) parameter.description = spec.description;
+    if (spec.default !== undefined) parameter.default = spec.default;
+    if (Array.isArray(spec.enum)) parameter.enum = [...spec.enum];
+    if (required.has(key)) parameter.required = true;
+    parameters[key] = parameter;
+  }
+  return parameters;
+}
+
+/**
+ * @param {any} signal
+ */
+function createAbortError(signal) {
+  const reason = signal?.reason;
+  const error = new Error(typeof reason === 'string' ? reason : '操作已取消。');
+  error.name = 'AbortError';
+  if (reason !== undefined) error.cause = reason;
+  return error;
+}
+
+/**
+ * Spawn the core CLI and collect its stdout. Resolves with stdout text when
+ * the core exits with code 0; rejects with an Error otherwise (missing Python,
+ * non-zero exit with the stderr tail, timeout, or AbortError).
+ *
+ * @param {{
+ *   config: any,
+ *   args: string[],
+ *   timeoutMs: number,
+ *   signal?: AbortSignal,
+ *   env?: Record<string, string | undefined>,
+ *   spawnImpl?: Function,
+ *   activeChildren?: Set<any>,
+ * }} options
+ * @returns {Promise<string>}
+ */
+export function runCoreCli(options) {
+  const {
+    config,
+    args,
+    timeoutMs,
+    signal,
+    env = process.env,
+    spawnImpl = spawnChild,
+    activeChildren,
+  } = options;
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) {
+      reject(createAbortError(signal));
+      return;
+    }
+    const paths = resolveCorePaths(config, env);
+    if (!paths.ok) {
+      reject(new Error(paths.error));
+      return;
+    }
+    if (!fs.existsSync(paths.scriptPath)) {
+      reject(new Error('找不到核心脚本 agent_notify.py，请在高级设置填写核心配置文件路径。'));
+      return;
+    }
+    const pythonRaw = configField(config, 'pythonPath');
+    const python = typeof pythonRaw === 'string' && pythonRaw.trim() ? pythonRaw.trim() : 'python';
+    if (python.includes('\0')) {
+      reject(new Error('Python 路径不合法。'));
+      return;
+    }
+    const argv = [paths.scriptPath, ...args.map((item) => String(item))];
+    const commandLineLength = python.length + 1 + argv.reduce((total, item) => total + item.length + 3, 0);
+    if (commandLineLength > MAX_COMMAND_LINE_CHARS) {
+      reject(new Error(`命令参数过长（约 ${commandLineLength} 字符，超过 Windows 命令行上限）；请缩短 details 等字段后重试。`));
+      return;
+    }
+    const childEnv = { ...(env || {}), AGENT_NOTIFY_CONFIG: paths.configPath, PYTHONIOENCODING: 'utf-8' };
+    const dataDirRaw = configField(config, 'dataDir');
+    const dataDir = typeof dataDirRaw === 'string' ? dataDirRaw.trim() : '';
+    if (dataDir) childEnv.AGENT_NOTIFY_DATA_DIR = dataDir;
+
+    let settled = false;
+    let stdout = '';
+    let stderr = '';
+    let timer = null;
+    /** @type {any} */
+    let child = null;
+    const onAbort = () => {
+      try {
+        if (child && typeof child.kill === 'function' && !child.killed) child.kill();
+      } catch {
+        // The process may have exited already.
+      }
+      settle(reject, createAbortError(signal));
+    };
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (signal && typeof signal.removeEventListener === 'function') {
+        signal.removeEventListener('abort', onAbort);
+      }
+      if (child && activeChildren && typeof activeChildren.delete === 'function') {
+        activeChildren.delete(child);
+      }
+    };
+    /**
+     * @param {(value: any) => void} fn
+     * @param {any} value
+     */
+    const settle = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn(value);
+    };
+
+    try {
+      child = spawnImpl(python, argv, {
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+        shell: false,
+      });
+    } catch {
+      settle(reject, new Error('无法启动核心进程，请检查 Python 路径与核心脚本。'));
+      return;
+    }
+    if (activeChildren && typeof activeChildren.add === 'function') activeChildren.add(child);
+    if (child.stdout && typeof child.stdout.on === 'function') {
+      child.stdout.on('data', (chunk) => {
+        stdout += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      });
+    }
+    if (child.stderr && typeof child.stderr.on === 'function') {
+      child.stderr.on('data', (chunk) => {
+        stderr += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+        if (stderr.length > MAX_ERROR_TAIL_CHARS * 4) stderr = stderr.slice(-MAX_ERROR_TAIL_CHARS * 4);
+      });
+    }
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      try {
+        if (child && typeof child.kill === 'function') child.kill();
+      } catch {
+        // The process may have exited already.
+      }
+      settle(reject, new Error(`核心命令执行超时（${Math.round(timeoutMs / 1000)} 秒），已终止。`));
+    }, timeoutMs);
+    if (typeof timer.unref === 'function') timer.unref();
+    if (child && typeof child.on === 'function') {
+      child.on('error', () => {
+        settle(reject, new Error('找不到 Python 解释器，请检查 PATH 或在高级设置填写 Python 路径。'));
+      });
+      child.on('close', (code, closeSignal) => {
+        if (settled) return;
+        if (code === 0) {
+          settle(resolve, stdout);
+        } else if (closeSignal) {
+          settle(reject, new Error(`核心命令被中断（${closeSignal}）。`));
+        } else {
+          const tail = `${stderr}`.trim().slice(-MAX_ERROR_TAIL_CHARS);
+          const fallback = `${stdout}`.trim().slice(-MAX_ERROR_TAIL_CHARS);
+          settle(reject, new Error(tail || fallback || `核心命令失败（退出码 ${code}）。`));
+        }
+      });
+    }
+  });
+}
+
+/**
+ * Build the native notify / wait_instruction tools from native-tools.json.
+ * Each tool spawns the core CLI (shell:false, --option=value) and returns the
+ * core's stdout text unchanged.
+ *
+ * @param {Function} defineTool
+ * @param {{ config?: any, env?: Record<string, string | undefined>, spawnImpl?: Function, activeChildren?: Set<any> }} [options]
+ */
+export function buildNativeTools(defineTool, options = {}) {
+  const {
+    config = {},
+    env = process.env,
+    spawnImpl = spawnChild,
+    activeChildren,
+  } = options;
+  if (typeof defineTool !== 'function') {
+    throw new Error('defineTool 不可用。');
+  }
+  const spec = readNativeToolsSpec();
+  const toolsByName = new Map((spec.tools ?? []).map((tool) => [tool.name, tool]));
+  const notifySpec = toolsByName.get('notify');
+  const waitSpec = toolsByName.get('wait_instruction');
+  if (!notifySpec || !waitSpec) {
+    throw new Error('原生工具清单缺少 notify 或 wait_instruction 定义。');
+  }
+  /**
+   * @param {any} toolSpec
+   * @param {(args: any, exec: any) => Promise<string>} execute
+   * @param {number} timeoutMs
+   */
+  const makeTool = (toolSpec, execute, timeoutMs) => defineTool({
+    name: toolSpec.name,
+    description: toolSpec.description,
+    parameters: nativeToolParameters(toolSpec.inputSchema),
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: typeof value === 'string' ? value : String(value ?? '') }],
+    },
+    timeoutMs,
+    host: 'independent',
+    isConcurrencySafe: () => false,
+    execute,
+  });
+
+  const notifyTool = makeTool(notifySpec, async (args, exec) => {
+    const argv = ['notify'];
+    for (const key of ['task', 'status', 'summary', 'source', 'details', 'risk', 'next', 'project']) {
+      if (args && args[key] !== undefined && args[key] !== null) {
+        argv.push(`--${key}=${String(args[key])}`);
+      }
+    }
+    return runCoreCli({
+      config,
+      args: argv,
+      timeoutMs: NATIVE_NOTIFY_TIMEOUT_MS,
+      signal: exec?.signal,
+      env,
+      spawnImpl,
+      activeChildren,
+    });
+  }, NATIVE_NOTIFY_TIMEOUT_MS);
+
+  const waitTool = makeTool(waitSpec, async (args, exec) => {
+    const requested = args && args.timeout_seconds !== undefined
+      ? args.timeout_seconds
+      : NATIVE_WAIT_DEFAULT_SECONDS;
+    if (!Number.isInteger(requested) || requested < 0) {
+      throw new Error('timeout_seconds 必须是不小于 0 的整数。');
+    }
+    const seconds = Math.min(requested, NATIVE_WAIT_MAX_SECONDS);
+    const argv = ['wait', String(args.project), `--timeout=${seconds}`];
+    if (args.ack_id !== undefined && args.ack_id !== null) {
+      argv.push(`--ack-id=${String(args.ack_id)}`);
+    }
+    return runCoreCli({
+      config,
+      args: argv,
+      timeoutMs: seconds * 1000 + NATIVE_WAIT_MARGIN_MS,
+      signal: exec?.signal,
+      env,
+      spawnImpl,
+      activeChildren,
+    });
+  }, NATIVE_WAIT_MAX_TIMEOUT_MS);
+
+  return [notifyTool, waitTool];
+}
+
+/**
  * Cordis entry point.
  *
  * @param {any} ctx
  * @param {any} config
+ * @param {{ importTools?: Function, spawnImpl?: Function, env?: Record<string, string | undefined> }} [options]
  */
-export function apply(ctx, config) {
+export function apply(ctx, config, options = {}) {
   const log = createLogger(ctx);
   /** @type {WakeMonitor | null} */
   let monitor = null;
@@ -1828,6 +2138,17 @@ export function apply(ctx, config) {
   let monitorEffectInstalled = false;
   /** @type {boolean | null} */
   let wasPaused = null;
+  /** @type {{ register: Function, get?: Function } | null} */
+  let toolsService = null;
+  let nativeGeneration = 0;
+  let nativeDisposed = false;
+  /** @type {(() => void) | null} */
+  let nativeRegistrationDisposer = null;
+  /** @type {Set<any>} */
+  const activeNativeChildren = new Set();
+  const nativeImportTools = typeof options?.importTools === 'function' ? options.importTools : null;
+  const nativeSpawnImpl = typeof options?.spawnImpl === 'function' ? options.spawnImpl : spawnChild;
+  const nativeEnv = options && options.env && typeof options.env === 'object' ? options.env : process.env;
 
   const stopMonitor = () => {
     if (monitor !== null) {
@@ -1836,7 +2157,133 @@ export function apply(ctx, config) {
     }
   };
 
+  const disposeNativeRegistration = () => {
+    if (nativeRegistrationDisposer !== null) {
+      const disposer = nativeRegistrationDisposer;
+      nativeRegistrationDisposer = null;
+      try {
+        disposer();
+      } catch {
+        // Ignore disposal failures.
+      }
+    }
+  };
+
+  const killActiveNativeChildren = () => {
+    for (const child of activeNativeChildren) {
+      try {
+        if (child && typeof child.kill === 'function' && !child.killed) child.kill();
+      } catch {
+        // The process may have exited already.
+      }
+    }
+    activeNativeChildren.clear();
+  };
+
+  const nativeToolsEnabled = () => {
+    const raw = configField(config, 'nativeTools');
+    if (raw === undefined || raw === null) return false;
+    if (typeof raw !== 'boolean') {
+      log('warn', '配置无效：nativeTools 必须是布尔值；原生工具不注册。');
+      return false;
+    }
+    return raw;
+  };
+
+  const truncateNativeError = (error) => {
+    const text = error && typeof error.message === 'string' ? error.message : String(error ?? '未知错误');
+    return text.length > 300 ? `${text.slice(0, 300)}…` : text;
+  };
+
+  const syncNativeTools = async () => {
+    const generation = ++nativeGeneration;
+    disposeNativeRegistration();
+    if (nativeDisposed) return;
+    if (!nativeToolsEnabled()) {
+      killActiveNativeChildren();
+      return;
+    }
+    const tools = toolsService;
+    if (!tools || typeof tools.register !== 'function') return;
+    let defineTool;
+    try {
+      const module = nativeImportTools !== null
+        ? await nativeImportTools()
+        : await import('@deepseek-ai/dsh-tools');
+      defineTool = module && module.defineTool;
+    } catch {
+      if (generation !== nativeGeneration || nativeDisposed) return;
+      log('warn', 'nativeTools 已开启，但当前 DSH 版本不提供兼容的 tools API；原生工具未注册。');
+      return;
+    }
+    if (generation !== nativeGeneration || nativeDisposed) return;
+    if (typeof defineTool !== 'function') {
+      log('warn', 'nativeTools 已开启，但当前 DSH 版本不提供兼容的 tools API；原生工具未注册。');
+      return;
+    }
+    let built;
+    try {
+      built = buildNativeTools(defineTool, {
+        config,
+        env: nativeEnv,
+        spawnImpl: nativeSpawnImpl,
+        activeChildren: activeNativeChildren,
+      });
+    } catch (error) {
+      if (generation !== nativeGeneration || nativeDisposed) return;
+      log('warn', `生成原生工具定义失败（${truncateNativeError(error)}）；原生工具未注册。`);
+      return;
+    }
+    if (generation !== nativeGeneration || nativeDisposed) return;
+    const disposers = [];
+    try {
+      for (const tool of built) {
+        const dispose = tools.register(tool);
+        disposers.push(typeof dispose === 'function' ? dispose : () => {});
+      }
+    } catch (error) {
+      for (const dispose of disposers.reverse()) {
+        try {
+          dispose();
+        } catch {
+          // Ignore rollback failures.
+        }
+      }
+      if (generation !== nativeGeneration || nativeDisposed) return;
+      log('warn', `注册原生工具失败（${truncateNativeError(error)}）；已跳过原生工具，插件其余功能继续。`);
+      return;
+    }
+    if (generation !== nativeGeneration || nativeDisposed) {
+      for (const dispose of disposers.reverse()) {
+        try {
+          dispose();
+        } catch {
+          // Ignore rollback failures.
+        }
+      }
+      return;
+    }
+    nativeRegistrationDisposer = () => {
+      for (const dispose of disposers.reverse()) {
+        try {
+          dispose();
+        } catch {
+          // Ignore disposal failures.
+        }
+      }
+    };
+    log('info', `已注册原生工具：${NATIVE_TOOL_NAMES.join('、')}。`);
+    try {
+      if (typeof tools.get === 'function' && tools.get('mcp__agent-notify__notify') !== undefined) {
+        log('warn', '检测到 agent-notify MCP 连接器仍在提供同名工具；建议停用它以免重复。');
+      }
+    } catch {
+      // The duplicate warning is best effort only.
+    }
+  };
+
   const applyConfig = () => {
+    void syncNativeTools();
     const validation = validateConfig(readLiveConfig(config));
     if (!validation.ok) {
       if (lastValid !== null) {
@@ -1960,6 +2407,31 @@ export function apply(ctx, config) {
           }
         };
       }, 'dsh-muse-dispatch: local routes');
+    });
+  }
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['tools'], (toolsCtx) => {
+      if (!toolsCtx) return;
+      const activate = () => {
+        toolsService = toolsCtx.tools || null;
+        nativeDisposed = false;
+        void syncNativeTools();
+      };
+      if (typeof toolsCtx.effect === 'function') {
+        toolsCtx.effect(() => {
+          activate();
+          return () => {
+            nativeDisposed = true;
+            nativeGeneration += 1;
+            disposeNativeRegistration();
+            killActiveNativeChildren();
+            toolsService = null;
+          };
+        }, 'dsh-muse-dispatch: native tools');
+      } else {
+        activate();
+      }
     });
   }
 }
