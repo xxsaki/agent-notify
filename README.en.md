@@ -345,6 +345,8 @@ Because a plugin named `dsh-agent-notify` already exists on the marketplace, thi
 
 Open “Muse Dispatch” on the Plugins page and click **Configure** on its settings page to finish all configuration without editing `cordis.patch.yml` by hand:
 
+![Muse Dispatch settings page: wake switches, data directory, project ↔ session mappings, add-mapping form, and registered projects](dsh-muse-dispatch/assets/settings-page.png)
+
 - **Enable switch**: off by default; when off the plugin does not read the data directory, does not poll, and performs no wakes. A valid data directory is required before enabling.
 - **Pause switch**: independent of the enable switch. While paused the plugin does not poll, wake, count attempts, or write its state file; resuming from pause (pause on → off) clears the runtime wake state (control suppression, startup backlog, and window budget) as the manual recovery path. Turning the enable switch off does not change the pause state.
 - **Data directory**: absolute path to the **core** Agent Notify data directory (`AGENT_NOTIFY_DATA_DIR`, the config's `data_dir`, or the default `~/agent-notify-data`), **not** the directory containing `config.json`. The page only reads registered project names from `<dataDir>/projects.json`.

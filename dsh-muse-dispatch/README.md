@@ -4,6 +4,12 @@ Agent Notify 的可选 DeepSeek Harness 插件，**专供 Muse 派活给 DSH 使
 
 It is the optional DeepSeek Harness plugin for Agent Notify, dedicated to Muse task dispatch to DSH (renamed from `dsh-agent-notify` in v0.7.0 to avoid confusion with another marketplace plugin of that name). When an explicitly mapped session is idle and its project has an unclaimed instruction (and no claimed `stop`/`wait_user` control, startup backlog, or window budget blocks it), it asks that session to call `wait_instruction` (`timeout_seconds=0`, non-blocking) to claim the instruction body and to call `notify` and stop after execution; the wake monitor never reads mail configuration, sends mail, creates sessions, or consumes instructions. Since v0.5.0 its settings page also edits the core mail settings in `config.json` and can send a test mail on user action. Since v0.9.0 the plugin can also register `notify` and `wait_instruction` directly as DSH native tools (`nativeTools`), so once enabled a manually added MCP connector is no longer needed.
 
+## 设置页截图
+
+![Muse Dispatch 设置页：唤醒开关、数据目录、项目 ↔ 会话映射、新增映射与已登记项目](assets/settings-page.png)
+
+截图取自隔离实例（演示数据：临时数据目录 `E:/agent-notify-data-demo` 与演示项目 `demo-project`、`my-project`，会话 ID 为演示值），页面下半部分还有「邮件通知」与「高级设置」区，未入图。
+
 ## 环境与安装
 
 - 需要 DeepSeek Harness 0.4.x；本机实测版本为 **0.4.0-rc.2**。它依赖 DSH 的插件包格式和 `sessionController` 接口，不保证适用于其他 DSH 版本或其他 MCP 客户端。

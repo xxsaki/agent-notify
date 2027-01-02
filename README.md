@@ -366,6 +366,8 @@ v0.9.0 起，伴随插件 `dsh-muse-dispatch` 在配置 `nativeTools: true` 时�
 
 在“插件”页面打开“Muse Dispatch”，在它的设置页点“配置”，即可完成全部配置，不需要手改 `cordis.patch.yml`：
 
+![Muse Dispatch 设置页：唤醒开关、数据目录、项目 ↔ 会话映射、新增映射与已登记项目](dsh-muse-dispatch/assets/settings-page.png)
+
 - **启用开关**：默认关闭；关闭时不读取数据目录、不轮询，也不执行任何唤醒。启用前须先设置合法的数据目录。
 - **暂停开关**：独立于启用开关。暂停时插件不轮询、不唤醒、不计次、不写状态文件；从暂停恢复（暂停开→关）会清除运行时唤醒状态（控制抑制、启动积压与窗口预算），这是人工恢复出口。关闭启用开关不影响暂停状态。
 - **数据目录**：核心 Agent Notify 数据目录的绝对路径（`AGENT_NOTIFY_DATA_DIR`、配置里的 `data_dir`，或默认的 `~/agent-notify-data`）；**不是** `config.json` 所在目录。页面只读取 `<dataDir>/projects.json` 里的已登记项目名称。
