@@ -364,8 +364,8 @@ window.__ModuleLoader__.load({
       const duplicateOf = (entry) => entries.find((other) => other.project !== entry.project && other.sessionId === entry.sessionId)
 
       return h('div', { style: styles.box },
-        h('h3', { style: styles.title }, 'Muse派活'),
-        h('div', { style: styles.hint }, '配置项目与会话的对应关系。Muse派活只对已登记的 Agent Notify 项目和空闲会话生效；一个会话只能映射一个项目。'),
+        h('h3', { style: styles.title }, 'Muse Dispatch'),
+        h('div', { style: styles.hint }, '配置项目与会话的对应关系。Muse Dispatch 只对已登记的 Agent Notify 项目和空闲会话生效；一个会话只能映射一个项目。'),
 
         !ready
           ? h('div', { style: styles.warn }, snap && snap.status === 'loading' ? '正在读取配置…' : '配置暂不可用，请稍后重试。')

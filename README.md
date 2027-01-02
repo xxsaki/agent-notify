@@ -328,7 +328,7 @@ v0.9.0 起，伴随插件 `dsh-muse-dispatch` 在配置 `nativeTools: true` 时�
 
 ## 可选伴随插件：DeepSeek Harness 会话唤醒
 
-`dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，v0.7.0 起由 `dsh-agent-notify` 改名而来）是 v0.4.0 新增、v0.4.1 与 v0.5.0 完善的 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取；同时用暂停开关、控制抑制、启动积压与窗口预算避免打扰。v0.5.0 起，同一个设置页还可读取、保存核心 `config.json` 的邮件设置并发起测试发信。v0.8.0 起，唤醒消息提示会话用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取指令正文，执行完用 `notify` 回报后停下，不再在会话里等待下一条指令。它专供 Muse 派活给 DSH 使用：Muse 通过专属邮箱接收通知并派发指令，DSH 在本机执行；它不替代核心 Agent Notify，也不需要其他 MCP 客户端安装。
+`dsh-muse-dispatch`（显示名「Muse Dispatch」，v0.7.0 起由 `dsh-agent-notify` 改名而来）是 v0.4.0 新增、v0.4.1 与 v0.5.0 完善的 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取；同时用暂停开关、控制抑制、启动积压与窗口预算避免打扰。v0.5.0 起，同一个设置页还可读取、保存核心 `config.json` 的邮件设置并发起测试发信。v0.8.0 起，唤醒消息提示会话用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取指令正文，执行完用 `notify` 回报后停下，不再在会话里等待下一条指令。它专供 Muse 派活给 DSH 使用：Muse 通过专属邮箱接收通知并派发指令，DSH 在本机执行；它不替代核心 Agent Notify，也不需要其他 MCP 客户端安装。
 
 它是 DSH 的伴随插件，不是新的 MCP server，也不替代上一节的核心 MCP server。v0.9.0 起它还可在 DSH 内直接注册 `notify` 与 `wait_instruction` 原生工具（`nativeTools`），启用后不必再手动添加 MCP 连接器；其他 MCP 客户端仍需核心 MCP server。只使用其他 MCP 客户端、且不需要自动唤醒时，可以完全不安装它。插件默认关闭（唤醒监控）；新装模板的 `nativeTools` 默认开启。
 
@@ -342,7 +342,7 @@ v0.9.0 起，伴随插件 `dsh-muse-dispatch` 在配置 `nativeTools: true` 时�
 
 1. 确认已按前面的步骤克隆并配置 Agent Notify；插件就在仓库的 `dsh-muse-dispatch` 子目录。
 2. 打开 DeepSeek Harness 的“插件”页面，点击“添加插件”，选择本地目录 `agent-notify\dsh-muse-dispatch` 并完成安装。不同 DSH 版本的界面入口可能略有差异，也可以使用该版本 DSH 提供的本地插件安装方式。
-3. 已安装列表里应出现“Muse派活”（包名 `dsh-muse-dispatch`，英文显示名 Muse Dispatch）。它默认不启用唤醒监控；新装模板已设 `nativeTools: true`，装完即注册原生工具（见上文「原生工具注册」）。
+3. 已安装列表里应出现“Muse Dispatch”（包名 `dsh-muse-dispatch`）。它默认不启用唤醒监控；新装模板已设 `nativeTools: true`，装完即注册原生工具（见上文「原生工具注册」）。
 4. 从旧版 `dsh-agent-notify`（v0.5.0 及以前）升级时，按下面的“从旧版升级”操作。
 
 #### 从旧版 `dsh-agent-notify` 升级（v0.7.0）
@@ -360,11 +360,11 @@ v0.9.0 起，伴随插件 `dsh-muse-dispatch` 在配置 `nativeTools: true` 时�
 
    也可用 `--dsh-home` 指定 DSH home，或使用环境变量 `DSH_PROFILE` / `DSH_HOME`（默认 desktop 与 `~/.dsh`）。迁移会：把 profile `package.json` 的 `dependencies.dsh-agent-notify` 改名为 `dsh-muse-dispatch`（`link:` 目标若为旧目录名且新目录存在，同步指向新目录），把 `dsh.profile.bundles` 中的旧包名改为新包名；把 `cordis.patch.yml` 里旧覆盖条目 `- id: agent-notify-wake` / `name: 'dsh-agent-notify'` 改为 `- id: muse-dispatch` / `name: 'dsh-muse-dispatch'`，`config` 整块原样保留（启用状态、数据目录与项目映射都不变）。如果新插件已经写入默认覆盖条目 `- id: muse-dispatch`，迁移会把旧条目合并到新条目并删除旧条目，以旧 `config` 为准，不产生重复行。若 `cordis.patch.yml` 的 `insert` 列表里手写过旧/新插件行 id，或 `$DSH_HOME/cordis.patch.yml` 提及旧/新插件标识，迁移会中止并提示人工处理，不静默留下重复行。迁移不读取也不修改真实 `config.json`，输出不包含会话 id。
 4. 把旧的运行时状态 `<dataDir>/.dsh-agent-notify/wake-state.json` 复制到 `<dataDir>/.dsh-muse-dispatch/wake-state.json`：`--apply` 时若新路径不存在会自动复制并保留旧文件作备份；若新路径已存在且内容不同则跳过并提示。之后插件只读写新路径。
-5. 重启或刷新 DSH，打开“Muse派活”设置页确认旧映射仍然存在。确认无误后可删除旧目录 `dsh-agent-notify\` 与旧状态目录 `.dsh-agent-notify\`；旧目录不保留兼容垫片，也不接受旧包名。
+5. 重启或刷新 DSH，打开“Muse Dispatch”设置页确认旧映射仍然存在。确认无误后可删除旧目录 `dsh-agent-notify\` 与旧状态目录 `.dsh-agent-notify\`；旧目录不保留兼容垫片，也不接受旧包名。
 
 ### 2. 在插件设置页配置（v0.4.1 / v0.5.0）
 
-在“插件”页面打开“Muse派活”，在它的设置页点“配置”，即可完成全部配置，不需要手改 `cordis.patch.yml`：
+在“插件”页面打开“Muse Dispatch”，在它的设置页点“配置”，即可完成全部配置，不需要手改 `cordis.patch.yml`：
 
 - **启用开关**：默认关闭；关闭时不读取数据目录、不轮询，也不执行任何唤醒。启用前须先设置合法的数据目录。
 - **暂停开关**：独立于启用开关。暂停时插件不轮询、不唤醒、不计次、不写状态文件；从暂停恢复（暂停开→关）会清除运行时唤醒状态（控制抑制、启动积压与窗口预算），这是人工恢复出口。关闭启用开关不影响暂停状态。

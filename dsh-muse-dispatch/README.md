@@ -1,4 +1,4 @@
-# dsh-muse-dispatch（Muse派活 / Muse Dispatch）
+# dsh-muse-dispatch（Muse Dispatch）
 
 Agent Notify 的可选 DeepSeek Harness 插件，**专供 Muse 派活给 DSH 使用**（v0.7.0 起由 `dsh-agent-notify` 改名而来，避免与市场里同名的另一个 `dsh-agent-notify` 插件混淆）。它主要做一件事：发现映射项目里有尚未被 `wait_instruction` 领取的普通指令时，在控制抑制、启动积压与频率预算允许的前提下，唤醒对应的空闲会话去领取。v0.5.0 起，它的设置页还提供核心邮件通道的设置区（读取、保存 `config.json` 并发送测试邮件）。v0.8.0 起，新协作流程是 agent 用 `notify` 回报后停下、不等待不续等；唤醒消息提示会话用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取指令正文并执行，执行完用 `notify` 回报后再次停下。v0.9.0 起，插件还可把 `notify` 与 `wait_instruction` 直接注册为 DSH 原生工具（`nativeTools`），启用后不必再手动添加 MCP 连接器。
 
@@ -10,7 +10,7 @@ It is the optional DeepSeek Harness plugin for Agent Notify, dedicated to Muse t
 - 运行时只使用 Node 内置模块和 DSH 自带的 `@deepseek-ai/schemastery`（声明为 `peerDependencies`，由 DSH 宿主提供，无需另行安装）；启用原生工具（`nativeTools: true`）时还会使用 DSH 自带的 `@deepseek-ai/dsh-tools` 与 `tools` 服务（同样由 DSH 宿主提供，已声明在 `peerDependencies`，无需另行安装）。不会启动常驻进程，代码随 DSH 的插件宿主加载。
 - 先在仓库根目录按 `README.md` 配置好 Agent Notify 核心，并登记项目、准备一个现有的 DSH 会话；本插件不会创建会话。
 
-在 DeepSeek Harness 的“插件”页面点击“添加插件”，选择本仓库的 `dsh-muse-dispatch` 子目录并完成安装。列表中出现“Muse派活”（英文界面 "Muse Dispatch"，包名 `dsh-muse-dispatch`）即成功。唤醒监控默认关闭；插件包自带的新装模板 `cordis.patch.yml` 默认 `nativeTools: true`，因此装完即注册 `notify` 与 `wait_instruction` 原生工具（见下文「原生工具注册（v0.9.0）」）。已安装用户升级后 `nativeTools` 默认为 `false`，行为与 v0.8.0 相同。
+在 DeepSeek Harness 的“插件”页面点击“添加插件”，选择本仓库的 `dsh-muse-dispatch` 子目录并完成安装。列表中出现“Muse Dispatch”（包名 `dsh-muse-dispatch`）即成功。唤醒监控默认关闭；插件包自带的新装模板 `cordis.patch.yml` 默认 `nativeTools: true`，因此装完即注册 `notify` 与 `wait_instruction` 原生工具（见下文「原生工具注册（v0.9.0）」）。已安装用户升级后 `nativeTools` 默认为 `false`，行为与 v0.8.0 相同。
 
 **从旧版 `dsh-agent-notify`（v0.5.0 及以前）升级**：旧目录 `dsh-agent-notify` 已改名为 `dsh-muse-dispatch`，插件行 id 改为 `muse-dispatch`，运行时状态目录改为 `<dataDir>/.dsh-muse-dispatch/`，本地路由改为 `/muse-dispatch/`。请先升级到本版本，再在仓库根目录运行核心迁移命令（默认只预演不写盘）：
 
@@ -23,7 +23,7 @@ python agent_notify.py migrate-dsh-plugin --profile desktop --apply    # 备份�
 
 ## 映射与启用（插件设置页）
 
-在“插件”页面找到“Muse派活”（包名 `dsh-muse-dispatch`），打开它的设置页即可完成全部配置，不需要手改 `cordis.patch.yml`：
+在“插件”页面找到“Muse Dispatch”（包名 `dsh-muse-dispatch`），打开它的设置页即可完成全部配置，不需要手改 `cordis.patch.yml`：
 
 - **唤醒开关**：默认关闭；关闭时不读取数据目录、不轮询，也不执行任何唤醒。启用前须先设置合法的数据目录。
 - **暂停开关**：独立于启用开关。暂停时插件不轮询、不唤醒、不计次、不写状态文件；从暂停恢复（暂停开→关）会清除该数据目录下的运行时唤醒状态（控制抑制、启动积压与窗口预算），这是人工恢复出口。关闭启用开关不影响暂停状态。

@@ -3554,7 +3554,7 @@ def run_migrate_dsh_plugin(
                 _migrate_atomic_write_bytes(wake_target, wake_source.read_bytes())
                 lines_out.append(f"已复制：{wake_source} → {wake_target}（旧文件保留作备份）")
         lines_out.append(
-            "完成。请重启或刷新 DSH，然后打开「Muse派活」设置页确认旧映射仍然存在。"
+            "完成。请重启或刷新 DSH，然后打开「Muse Dispatch」设置页确认旧映射仍然存在。"
         )
     return 0, "\n".join(lines_out)
 

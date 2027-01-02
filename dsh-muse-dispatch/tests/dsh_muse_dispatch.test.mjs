@@ -740,7 +740,7 @@ test('package manifest exports localized metadata, the icon, the patch, and the 
     assert.equal(typeof meta.description, 'string');
     assert.ok(meta.title.length > 0);
     assert.ok(meta.description.length > 0);
-    assert.equal(meta.title, locale === 'zh' ? 'Muse派活' : 'Muse Dispatch');
+    assert.equal(meta.title, 'Muse Dispatch');
   }
   const icon = fs.readFileSync(path.join(PACKAGE_DIR, 'icon.svg'));
   assert.ok(icon.length > 0 && icon.length <= 256 * 1024);
