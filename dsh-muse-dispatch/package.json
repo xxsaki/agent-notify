@@ -1,6 +1,6 @@
 {
   "name": "dsh-muse-dispatch",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "description": "Muse Dispatch — wakes an idle, mapped DeepSeek Harness session when an Agent Notify project has unclaimed instructions, for Muse task dispatch.",
   "type": "module",

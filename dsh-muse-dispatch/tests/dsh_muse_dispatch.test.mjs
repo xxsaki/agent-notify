@@ -355,8 +355,11 @@ test('a wake message has an id, uses the project name only, and never contains i
   assert.equal(Object.isFrozen(message.content), true);
   assert.equal(Object.isFrozen(message.content[0]), true);
   const text = message.content[0].text;
-  assert.equal(text, '[Agent Notify] demo 有新指令，请用 wait_instruction 领取执行。');
-  assert.equal(text.includes('timeout_seconds'), false);
+  assert.equal(
+    text,
+    '[Agent Notify] demo 有新指令，请用 wait_instruction（timeout_seconds=0）领取执行；执行完用 notify 回报后停下，不要等待。',
+  );
+  assert.equal(text.includes('timeout_seconds=0'), true);
   assert.equal(text.includes('ack_id'), false);
   assert.notEqual(buildWakeMessage('demo').id, message.id);
 });
@@ -436,7 +439,7 @@ test('WakeMonitor leaves busy sessions alone without consuming attempts or coold
   assert.equal(logs.filter((line) => line.includes('running')).length, 1);
   assert.equal(
     steered[0].content[0].text,
-    '[Agent Notify] demo 启动时检测到 1 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。',
+    '[Agent Notify] demo 启动时检测到 1 条未领取指令，请先提示用户并等待确认，不要直接执行；用户确认后用 wait_instruction（timeout_seconds=0）领取。',
   );
 });
 
@@ -654,7 +657,7 @@ test('apply registers one effect only for a valid active configuration and clean
 test('package manifest exports localized metadata, the icon, the patch, and the client entry', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-muse-dispatch');
-  assert.equal(pkg.version, '0.7.0');
+  assert.equal(pkg.version, '0.8.0');
   assert.equal(pkg.private, true);
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.exports['.'], './index.js');
@@ -923,7 +926,10 @@ test('a new normal instruction after a control lifts suppression and wakes again
   clock += 1;
   assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
   assert.equal(steered.length, 1);
-  assert.equal(steered[0].content[0].text, '[Agent Notify] demo 有新指令，请用 wait_instruction 领取执行。');
+  assert.equal(
+    steered[0].content[0].text,
+    '[Agent Notify] demo 有新指令，请用 wait_instruction（timeout_seconds=0）领取执行；执行完用 notify 回报后停下，不要等待。',
+  );
   let saved = readWakeState(dataDir).state.projects.demo;
   assert.equal(saved.control, null);
   assert.deepEqual(saved.wakes, [NOW + 1]);
@@ -967,7 +973,7 @@ test('startup backlog hints once, blocks wakes until cleared, then wakes for new
   assert.equal(steered.length, 1);
   assert.equal(
     steered[0].content[0].text,
-    '[Agent Notify] demo 启动时检测到 2 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。',
+    '[Agent Notify] demo 启动时检测到 2 条未领取指令，请先提示用户并等待确认，不要直接执行；用户确认后用 wait_instruction（timeout_seconds=0）领取。',
   );
   let saved = readWakeState(dataDir).state.projects.demo;
   assert.deepEqual(saved.backlog, { ids: ['n1', 'n2'], hinted: true });
@@ -1025,7 +1031,7 @@ test('a failed startup hint counts toward the wake budget and is retried once af
   assert.equal(steered.length, 1);
   assert.equal(
     steered[0].content[0].text,
-    '[Agent Notify] demo 启动时检测到 1 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。',
+    '[Agent Notify] demo 启动时检测到 1 条未领取指令，请先提示用户并等待确认，不要直接执行；用户确认后用 wait_instruction（timeout_seconds=0）领取。',
   );
   saved = readWakeState(dataDir).state.projects.demo;
   assert.deepEqual(saved.backlog, { ids: ['n1'], hinted: true });

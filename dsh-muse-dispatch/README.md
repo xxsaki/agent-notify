@@ -1,8 +1,8 @@
 # dsh-muse-dispatch（Muse派活 / Muse Dispatch）
 
-Agent Notify 的可选 DeepSeek Harness 插件，**专供 Muse 派活给 DSH 使用**（v0.7.0 起由 `dsh-agent-notify` 改名而来，避免与市场里同名的另一个 `dsh-agent-notify` 插件混淆）。它主要做一件事：发现映射项目里有尚未被 `wait_instruction` 领取的普通指令时，在控制抑制、启动积压与频率预算允许的前提下，唤醒对应的空闲会话去领取。v0.5.0 起，它的设置页还提供核心邮件通道的设置区（读取、保存 `config.json` 并发送测试邮件）。
+Agent Notify 的可选 DeepSeek Harness 插件，**专供 Muse 派活给 DSH 使用**（v0.7.0 起由 `dsh-agent-notify` 改名而来，避免与市场里同名的另一个 `dsh-agent-notify` 插件混淆）。它主要做一件事：发现映射项目里有尚未被 `wait_instruction` 领取的普通指令时，在控制抑制、启动积压与频率预算允许的前提下，唤醒对应的空闲会话去领取。v0.5.0 起，它的设置页还提供核心邮件通道的设置区（读取、保存 `config.json` 并发送测试邮件）。v0.8.0 起，新协作流程是 agent 用 `notify` 回报后停下、不等待不续等；唤醒消息提示会话用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取指令正文并执行，执行完用 `notify` 回报后再次停下。
 
-It is the optional DeepSeek Harness plugin for Agent Notify, dedicated to Muse task dispatch to DSH (renamed from `dsh-agent-notify` in v0.7.0 to avoid confusion with another marketplace plugin of that name). When an explicitly mapped session is idle and its project has an unclaimed instruction (and no claimed `stop`/`wait_user` control, startup backlog, or window budget blocks it), it asks that session to call `wait_instruction`; the wake monitor never reads mail configuration, sends mail, creates sessions, or consumes instructions. Since v0.5.0 its settings page also edits the core mail settings in `config.json` and can send a test mail on user action.
+It is the optional DeepSeek Harness plugin for Agent Notify, dedicated to Muse task dispatch to DSH (renamed from `dsh-agent-notify` in v0.7.0 to avoid confusion with another marketplace plugin of that name). When an explicitly mapped session is idle and its project has an unclaimed instruction (and no claimed `stop`/`wait_user` control, startup backlog, or window budget blocks it), it asks that session to call `wait_instruction` (`timeout_seconds=0`, non-blocking) to claim the instruction body and to call `notify` and stop after execution; the wake monitor never reads mail configuration, sends mail, creates sessions, or consumes instructions. Since v0.5.0 its settings page also edits the core mail settings in `config.json` and can send a test mail on user action.
 
 ## 环境与安装
 
@@ -35,7 +35,7 @@ python agent_notify.py migrate-dsh-plugin --profile desktop --apply    # 备份�
 - **保存即热生效**：开关、数据目录与映射的修改会直接应用到运行中的插件，无需禁用再启用或重新加载 DSH；保存被拒绝（如版本冲突）时页面会提示。
 - 设置由 DSH 写入当前 profile 的 Cordis patch，写入的是 `- id: muse-dispatch` 的覆盖条目（`name: 'dsh-muse-dispatch'`）。以前手写在 `cordis.patch.yml` 里的同名 `- insert:` 条目会与插件包自带的默认条目重复：设置页能显示它，但保存会被 DSH 拒绝（`settings/rejected ... is overridden by a home patch or command-line overlay`）。把它改成覆盖条目即可（或在设置页关闭后删除旧条目再保存）；覆盖条目里的映射会原样显示在设置页中，可在页面里编辑或删除。从旧版 `dsh-agent-notify` 升级时，请用核心的 `migrate-dsh-plugin` 命令迁移旧的 `agent-notify-wake` 条目（见上）。
 - `projects` 的键是小写项目名，且必须已在核心登记；值是现有 DSH 会话 id。多个项目独立检查。没有可用映射或映射冲突时不会唤醒任何人，并记录可见警告。
-- 核心 MCP 连接器仍须保持可用，真正的领取由 `wait_instruction` 完成。
+- 核心 MCP 连接器仍须保持可用，真正的领取由 `wait_instruction`（`timeout_seconds=0` 非阻塞）完成。
 
 ## 邮件通知设置（v0.5.0）
 
@@ -57,13 +57,13 @@ python agent_notify.py migrate-dsh-plugin --profile desktop --apply    # 备份�
 - 以核心的 `state.json` 为准：`seen_ids`、`consumed_ids` 或 `pending` 中的指令视为已领取；过期、非法的指令行忽略。插件不会领取、确认或改写指令与状态。
 - 只有 `type` 为 `instruction` 的未领取、未过期指令才是唤醒候选；`stop` 与 `wait_user` 本身从不触发唤醒。
 - **控制抑制**：当一条 `stop` 或 `wait_user` 已被核心领取（其 id 出现在 `consumed_ids` 中）后，插件记录该控制；在它之后出现新的普通指令（`instruction`，行号更大，无论该指令是否已领取或过期）之前，不唤醒、不提示、不计预算。抑制记录保存在运行时状态文件里，跨插件重启/重载有效；控制指令在日志中找不到时保守保留抑制并限频警告。
-- **启动积压**：插件启动或重载后首次成功评估某个项目时，若已存在未领取的普通指令且运行时状态里没有该项目的积压记录，就把这些指令记为启动积压。此时最多向空闲会话提交一次启动提示（告知先询问用户并等待确认，不要调用 `wait_instruction` 或直接执行）；提示计入窗口预算与重试节奏，成功一次后不再唤醒或提示，直到积压中的指令全部被领取；此后新到的普通指令恢复正常唤醒。积压判定只在首次成功评估时做一次，结果持久化。
+- **启动积压**：插件启动或重载后首次成功评估某个项目时，若已存在未领取的普通指令且运行时状态里没有该项目的积压记录，就把这些指令记为启动积压。此时最多向空闲会话提交一次启动提示（告知先询问用户并等待确认，不要直接执行；用户确认后用 `wait_instruction`（`timeout_seconds=0`）领取）；提示计入窗口预算与重试节奏，成功一次后不再唤醒或提示，直到积压中的指令全部被领取；此后新到的普通指令恢复正常唤醒。积压判定只在首次成功评估时做一次，结果持久化。
 - **窗口预算**：每个项目在任意 10 分钟滑动窗口内最多 3 次唤醒或启动提示尝试（包括失败；忙碌会话不计次也不占预算）。预算时间戳持久化在运行时状态文件中，跨插件重启/重载有效。同一批未领取指令仍保留进程内的 2 次尝试上限。
 - 只唤醒状态为 `idle` 的映射会话，忙碌或暂停的会话下个周期再看，且不计尝试次数。
 - 同一批未领取指令最多尝试 2 次：首次尝试后至少冷却 30 秒，第二次还须距首次至少 120 秒。无法解析会话、会话不可用或被 `steer` 拒绝都算一次尝试。尝试计数保存在进程内，插件重启或重载后重置；窗口预算跨重启保留。
 - 运行时状态文件 `<dataDir>/.dsh-muse-dispatch/wake-state.json` 采用同目录临时文件 + fsync + rename 原子写入。文件缺失视为空状态；文件损坏或不可读时插件保守失败：暂停全部自动唤醒、不覆盖该文件、限频（60 秒）记录警告，修复或删除该文件后自动恢复。暂停时完全不读写该文件（恢复时的清除除外）。
-- 不创建会话，不改写通知的 `state.json`、`instructions.jsonl` 或 `projects.json`；真正的领取和确认仍由 `wait_instruction` 完成。
-- 唤醒消息只包含项目名和 `wait_instruction` 调用提示，不包含指令正文；消息来源是 `user`。普通唤醒文案为 `[Agent Notify] <project> 有新指令，请用 wait_instruction 领取执行。`；启动积压提示文案为 `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。`
+- 不创建会话，不改写通知的 `state.json`、`instructions.jsonl` 或 `projects.json`；真正的领取和确认仍由 `wait_instruction`（`timeout_seconds=0` 非阻塞）完成。
+- 唤醒消息只包含项目名和 `wait_instruction` 调用提示，不包含指令正文；消息来源是 `user`。普通唤醒文案为 `[Agent Notify] <project> 有新指令，请用 wait_instruction（timeout_seconds=0）领取执行；执行完用 notify 回报后停下，不要等待。`；启动积压提示文案为 `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要直接执行；用户确认后用 wait_instruction（timeout_seconds=0）领取。` 唤醒消息本身不携带正文，也不要求会话阻塞等待；未收到唤醒的会话保持停下、不轮询。
 - 唤醒监控不发送、接收或检查邮件，不调用 `notify`；只有用户在设置页点击「发送测试邮件」时才会调用核心 `test-mail` 真实发一封测试邮件。关闭或删除它只停止唤醒，不影响 Agent Notify 的 MCP 工具与待处理指令。
 
 ## 本机验收
@@ -73,6 +73,8 @@ v0.4.0 在 Windows、时区 +09:00 使用 DSH **0.4.0-rc.2** 做了隔离实测�
 v0.4.1 设置页在 Windows、时区 +09:00 使用 DSH **0.4.0-rc.2** 实测：`dataDir` 为空/相对路径被拦截；保存临时数据目录后设置即时生效（已登记项目清单随之切换）并已还原为真实数据目录；开关可关闭再启用并写入 patch；用测试项目 `ui-test-map` → 测试会话新增映射、改名与更换会话、取消删除与确认删除均成功，测试映射已清理；重复会话、重复项目名、非法项目名、空 Session ID、含控制字符的 Session ID 均被拦截；会话下拉可选取并自动填入 Session ID。手写的 `agent-notify-wake` 重复 `insert` 条目已按覆盖条目迁移（值不变），迁移后保存不再被拒；探针插件条目与临时依赖已从 profile 清理。
 
 v0.5.0 设置页在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 实测：桌面 GUI 通过 Electron 内的 DSH Web 服务以 POST 保存邮件设置、发送测试邮件成功（验证 Electron IPC POST 兼容）；用临时 `config.json`、本机假 SMTP 与哨兵授权码验证了保存后发信/收件邮箱生效、保留未知键、损坏 JSON（带 BOM）拒绝覆盖、测试邮件到达 2 个收件人、连接失败返回脱敏错误且不泄露授权码、`data_dir` 不一致只提示；测试发信未创建数据目录或日志；全程未读取真实 `config.json`、未改动真实映射，临时探针资产已清理。Node 测试 46 项、Python 测试 171 项通过。
+
+v0.8.0 等待机制（核心协议 + 插件文案）已通过隔离验收：临时数据目录/临时配置/临时项目下验证新协议模板（`notify` 后停下、不等待不续等不轮询、`timeout_seconds=0` 非阻塞领取与 ack）、`wait_instruction(timeout_seconds=0)` 立即返回指令或 `timeout`、未 ack 重复领取同一 pending、带 `ack_id` 一次调用确认并返回下一条 `instruction` 不丢失、无后续指令立即 `timeout`、`consumed_ids` 与 `pending` 状态正确；唤醒与积压新文案（含 `timeout_seconds=0`）由 Node 测试覆盖；阻塞默认仍为 20 秒。Python 测试 188 项、Node 测试 46 项通过；未读取真实 `config.json`、未改动真实数据与映射，临时资产已清理。
 
 ## 测试
 
@@ -88,4 +90,4 @@ Python 测试（仓库根目录）：
 python -m unittest discover -s tests
 ```
 
-46 项 Node 测试使用临时数据目录和模拟会话控制器，不发送邮件、不干扰真实会话。覆盖配置校验（含设置页使用的严格校验与 `paused`）、未领取指令读取、消息内容与不可变性、空闲判断、冷却与重试上限、批次变化、失败脱敏日志、多项目隔离、生命周期、volatile 配置热更新与无效更新保留上一份有效配置、只读登记项目路由、登记表读取规则、控制抑制与解除、启动积压与一次性提示、窗口预算与滑动窗口清理、运行时状态文件严格校验/原子写入/损坏与写失败时失败关闭、暂停开关与恢复清除、邮件设置读取（授权码只返回 `passwordSet`、保留未知键、缺失时回退 Gmail 默认）、保存校验与保留未知键、损坏 JSON 拒绝覆盖、`data_dir` 不一致提示、`/muse-dispatch/email` 与 `/muse-dispatch/email/test` 的同源/`Content-Type`/请求体大小上限/鉴权、`test-mail` 调用不把授权码放入命令行或环境变量且设置 `PYTHONIOENCODING=utf-8`、包清单（含客户端入口与暂停开关、新包名/行 id/路由/语言包标题，且运行时代码无旧名残留）与客户端邮件区渲染。Python 测试共 171 项（含 `test-mail` 子命令覆盖），核心工具参数与行为未改动。
+46 项 Node 测试使用临时数据目录和模拟会话控制器，不发送邮件、不干扰真实会话。覆盖配置校验（含设置页使用的严格校验与 `paused`）、未领取指令读取、消息内容与不可变性（v0.8.0 唤醒与积压新文案，含 `timeout_seconds=0`）、空闲判断、冷却与重试上限、批次变化、失败脱敏日志、多项目隔离、生命周期、volatile 配置热更新与无效更新保留上一份有效配置、只读登记项目路由、登记表读取规则、控制抑制与解除、启动积压与一次性提示、窗口预算与滑动窗口清理、运行时状态文件严格校验/原子写入/损坏与写失败时失败关闭、暂停开关与恢复清除、邮件设置读取（授权码只返回 `passwordSet`、保留未知键、缺失时回退 Gmail 默认）、保存校验与保留未知键、损坏 JSON 拒绝覆盖、`data_dir` 不一致提示、`/muse-dispatch/email` 与 `/muse-dispatch/email/test` 的同源/`Content-Type`/请求体大小上限/鉴权、`test-mail` 调用不把授权码放入命令行或环境变量且设置 `PYTHONIOENCODING=utf-8`、包清单（含客户端入口与暂停开关、新包名/行 id/路由/语言包标题，且运行时代码无旧名残留）与客户端邮件区渲染。Python 测试共 188 项（含 `test-mail` 子命令、v0.8.0 协议模板与 `timeout_seconds=0` 非阻塞领取/ack 返回下一条指令覆盖）。

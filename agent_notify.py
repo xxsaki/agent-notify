@@ -28,7 +28,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.7.0"
+__version__ = "0.8.0"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"
@@ -116,6 +116,7 @@ WAIT_TOOL_DEFINITION: dict[str, Any] = {
     "name": WAIT_TOOL_NAME,
     "description": (
         "等待项目指令：有则立即返回，否则至多等 20 秒（上限 600）。"
+        "新协作流程不等待，请传 timeout_seconds=0 只领取不等待。"
         "instruction 执行后带 ack_id；wait_user/stop 返回即停，无需 ack。"
         "同 id 只执行一次；reply_to 不符即停；超时不自动重试。"
     ),
@@ -132,7 +133,10 @@ WAIT_TOOL_DEFINITION: dict[str, Any] = {
                 "minimum": 0,
                 "maximum": 600,
                 "default": 20,
-                "description": "本次最多等待秒数；0 只查不等待；超过 600 按 600 处理",
+                "description": (
+                    "本次最多等待秒数；新协作流程传 0 只领取不等待；"
+                    "超过 600 按 600 处理"
+                ),
             },
             "ack_id": {
                 "type": "string",
@@ -1419,8 +1423,8 @@ def _protocol_snippet(project: str) -> str:
         "",
         f"- 本项目在 Agent Notify 中的 `project` 标识为：`{project}`。",
         "- 新会话开始时，先调用 `wait_instruction`（`project` 填本标识，`timeout_seconds=0`）检查是否有预置指令；有则按指令执行，无则正常开工。",
-        "- 任务完成、卡住、失败或有问题时，调用 `notify` 通知（`project` 填本标识），随后调用 `wait_instruction` 等待指导。",
-        "- 收到 `instruction` 后执行，并在下一次 `wait_instruction` 调用中带 `ack_id` 确认；`wait_user` / `stop` 返回即停，无需 ack；同一条指令只执行一次；每次等待默认 20 秒，超时后最多续等 2 次（约 1 分钟）；仍无指令就停下报告，不要无限续等。",
+        "- 任务完成、卡住、失败或有问题时，调用 `notify` 通知（`project` 填本标识）后停下：不要调用 `wait_instruction` 等待，也不要续等或轮询；新指令由 Muse 派活插件唤醒本会话后领取。",
+        "- 收到唤醒消息或 `instruction` 后，调用 `wait_instruction`（`project` 填本标识，`timeout_seconds=0`）非阻塞领取指令正文并执行；执行完再调用 `wait_instruction`（`project` 同上，`timeout_seconds=0`，`ack_id` 填刚执行的指令 ID）确认，随后调用 `notify` 回报并停下；`wait_user` / `stop` 返回即停，无需 ack；同一条指令只执行一次；若没有收到唤醒，保持停下，不要轮询或反复调用 `wait_instruction`。",
         "- 未获得明确批准，不执行 commit、push、创建远程仓库等操作。",
         "- 不读取 `config.json`；不把密码、账号、密钥等敏感信息写入通知内容。",
         PROTOCOL_END_MARKER,
@@ -1945,7 +1949,10 @@ def execute_wait_instruction(
     data_dir: str | os.PathLike[str] | None = None,
     now: Any = None,
 ) -> str | None:
-    """等待项目指令；取消/EOF 返回 None，其余返回紧凑 JSON 文本。"""
+    """等待或领取项目指令；取消/EOF 返回 None，其余返回紧凑 JSON 文本。
+
+    timeout_seconds=0 时非阻塞：只领取不等待。
+    """
 
     project, timeout, clamped, ack_id = _validate_wait_arguments(arguments)
     if cancel_event is None:
@@ -2618,7 +2625,9 @@ def run_doctor(
                     )
 
     lines.append(
-        "[提醒] wait_instruction 默认等待 20 秒；如显式传入更长 timeout_seconds（上限 600 秒），请确认 MCP 客户端工具超时 >600 秒；"
+        "[提醒] wait_instruction 仍保留等待能力（默认 20 秒，上限 600 秒）；"
+        "新协作流程不等待：唤醒后使用 timeout_seconds=0 非阻塞领取，回报后停下。"
+        "如显式传入更长 timeout_seconds，请确认 MCP 客户端工具超时 >600 秒；"
         "DeepSeek Harness 可设置 toolCallTimeoutMs: 660000"
         "（本项只提醒，不探测客户端配置）。"
     )
@@ -3611,7 +3620,10 @@ def build_cli_parser() -> argparse.ArgumentParser:
         dest="timeout_seconds",
         type=int,
         default=WAIT_DEFAULT_SECONDS,
-        help="等待秒数（默认 20，最大 600）",
+        help=(
+            "等待秒数（默认 20，最大 600；默认等待仅人工/兼容用途，"
+            "新协作流程请传 0 只领取不等待）"
+        ),
     )
     wait.add_argument("--ack-id", help="确认已执行完的指令 ID")
 

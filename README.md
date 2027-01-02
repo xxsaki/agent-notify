@@ -4,12 +4,12 @@
 
 Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：当 AI agent 完成任务、卡住、失败或需要人确认时，可以通过邮件把结果主动通知到外部收件人；项目负责人也可以通过本地指令通道给 agent 下达下一步指令，不必等人传话。
 
-当前版本为 **0.7.0**。它提供两个 MCP 工具：
+当前版本为 **0.8.0**。它提供两个 MCP 工具：
 
 - `notify`：发送邮件通知；可选绑定已登记项目，写入项目存档并返回通知编号。
-- `wait_instruction`：等待已登记项目的下一条负责人指令，并用 `ack_id` 确认已执行的指令。
+- `wait_instruction`：领取已登记项目的下一条负责人指令（新协作流程用 `timeout_seconds=0` 非阻塞领取），并用 `ack_id` 确认已执行的指令；仍保留阻塞等待能力（默认 20 秒）。
 
-0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件（当时名为 `dsh-agent-notify`），用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令；0.6.0 将 `wait_instruction` 的默认等待从 240 秒改为 20 秒（上限 600 秒与显式 `timeout_seconds` 不变，CLI `wait`、`doctor` 提醒与协作协议同步，配合唤醒插件可让空闲会话被直接叫醒）；0.7.0 将伴随插件改名为 `dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，行 id `muse-dispatch`，路由 `/muse-dispatch/...`，运行时状态目录 `.dsh-muse-dispatch/`），核心与插件统一版本 0.7.0，并新增 `migrate-dsh-plugin` 子命令，用于把 DSH profile 从旧插件平滑迁移到新插件。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
+0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件（当时名为 `dsh-agent-notify`），用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令；0.6.0 将 `wait_instruction` 的默认等待从 240 秒改为 20 秒（上限 600 秒与显式 `timeout_seconds` 不变，CLI `wait`、`doctor` 提醒与协作协议同步，配合唤醒插件可让空闲会话被直接叫醒）；0.7.0 将伴随插件改名为 `dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，行 id `muse-dispatch`，路由 `/muse-dispatch/...`，运行时状态目录 `.dsh-muse-dispatch/`），核心与插件统一版本 0.7.0，并新增 `migrate-dsh-plugin` 子命令，用于把 DSH profile 从旧插件平滑迁移到新插件；0.8.0 改为「`notify` 回报后停下、不等待/不续等，新指令由 `dsh-muse-dispatch` 唤醒插件触发后用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取正文」的协作流程，协议模板、唤醒/积压文案、工具说明、`doctor` 提醒与文档同步，核心与插件统一版本 0.8.0（`wait_instruction` 的阻塞等待与默认 20 秒保留给人工/兼容用途）。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
 
 ## 适用场景
 
@@ -17,7 +17,7 @@ Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：�
 - agent 卡住或失败时，把原因、风险和下一步建议发出去。
 - agent 有需要拍板的问题时，通过邮件提醒收件人。
 - 多个人或多个项目共用一台电脑上的 Agent Notify，用项目标识区分存档、限流、等待者和指令。
-- 多轮协作时，负责人用 `instruct` 写一条指令，agent 用 `wait_instruction` 领取；agent 发送通知后用 `notify` 回报，再等待下一条指导。
+- 多轮协作时，负责人用 `instruct` 写一条指令，agent 用 `wait_instruction`（`timeout_seconds=0`）领取；agent 发送通知后用 `notify` 回报并停下，新指令由唤醒插件唤醒后领取。
 - 专供 Muse app 派活给 DSH：Muse 用专属邮箱接收 DSH 完成、阻塞或待确认的通知；借助长期记忆、定时任务与手机端，负责人不在电脑前也能审核、派单，DSH 在本机执行。优点是协作闭环不必等人守在电脑前，通知进入负责人熟悉的邮箱。
 - 只需要单向邮件通知、不需要 DSH 执行与回传协作时，只使用 `notify` / `wait_instruction` 即可，不需要伴随插件与唤醒。
 
@@ -194,10 +194,12 @@ python agent_notify.py instruct my-project --text-file C:\notes\instruction.txt 
 # 命令行发送通知（与 MCP notify 使用同一执行逻辑和存档）
 python agent_notify.py notify --project my-project --task "完成测试" --status done --summary "全部测试通过" --details "165 项" --next "等待复核"
 
-# 等待/确认指令（stdout 与 MCP 工具返回文本一致：紧凑 JSON）
+# 领取/确认指令（stdout 与 MCP 工具返回文本一致：紧凑 JSON）；新协作流程用 --timeout 0 非阻塞领取
+python agent_notify.py wait my-project --timeout 0
+python agent_notify.py wait my-project --timeout 0 --ack-id instr-20270101-193000-a1b2c3
+# 阻塞等待（人工/兼容用途）：默认等待 20 秒
 python agent_notify.py wait my-project                      # 默认等待 20 秒
 python agent_notify.py wait my-project --timeout 30
-python agent_notify.py wait my-project --timeout 0 --ack-id instr-20270101-193000-a1b2c3
 
 # 只读自检；--no-network 跳过 SMTP 登录探测
 python agent_notify.py doctor --no-network
@@ -218,7 +220,7 @@ python agent_notify.py unregister my-project
 - 失败信息会说明项目数据目录、`instructions.jsonl` 或协议片段是否可能已经写入，以及能否直接重试（重复执行是安全的）。
 - `unregister` 只从登记表移除项目，不删除项目数据、指令、日志或 `AGENTS.md`。
 
-写入的协议会告诉该项目的 agent：用指定 `project` 标识调用 `wait_instruction` 与 `notify`，收到 `instruction` 后执行并 ack，`wait_user`/`stop` 立即停止；每次等待默认 20 秒，超时后最多续等两次（约 1 分钟），仍无指令就停下报告；未获明确批准不 commit/push/建远程仓库，不读取 `config.json`，不把敏感信息写进通知。该片段只是协作提示；是否遵守取决于 agent 和项目自身规则，需要人按项目情况复核。已登记项目的 `AGENTS.md` 片段不会自动更新（已有开始标记即跳过）；需要新片段时可手动更新，或删掉旧片段后重新 `register`。
+写入的协议会告诉该项目的 agent：新会话开始时先用 `wait_instruction`（`timeout_seconds=0`）检查预置指令；任务完成、卡住、失败或有问题时用指定 `project` 标识调用 `notify` 回报后停下，不要调用 `wait_instruction` 等待，也不要续等或轮询；收到唤醒消息或 `instruction` 后调用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取正文并执行，执行完带 `ack_id` 再调用一次确认，随后 `notify` 回报并停下；`wait_user`/`stop` 返回即停、无需 ack；同一条指令只执行一次；未收到唤醒则保持停下；未获明确批准不 commit/push/建远程仓库，不读取 `config.json`，不把敏感信息写进通知。该片段只是协作提示；是否遵守取决于 agent 和项目自身规则，需要人按项目情况复核。已登记项目的 `AGENTS.md` 片段不会自动更新（已有开始标记即跳过）；v0.8.0 之前登记的项目需要人工把旧片段（含「随后调用 `wait_instruction` 等待指导」「超时后最多续等 2 次」）替换为新片段，或删掉旧片段后重新 `register`。
 
 ### 唤醒命令 `wake_command`
 
@@ -280,7 +282,7 @@ python agent_notify.py unregister my-project
 
 ### 客户端工具超时设置
 
-`wait_instruction` 默认等待 20 秒，最长可传入 600 秒。DeepSeek Harness 的 MCP 连接器默认每次工具调用只等 60,000 毫秒（60 秒），默认的 20 秒已在这个范围内，不会再被默认客户端超时掐断。只有显式传入更长的 `timeout_seconds`（例如 240 秒或 600 秒）时，才需要把 DSH 对这个 MCP 服务器的工具调用超时设为大于 600 秒，例如 `660000` 毫秒。
+新协作流程（v0.8.0）不等待：唤醒后传 `timeout_seconds=0` 非阻塞领取，立即返回指令或 `{"status":"timeout"}`，不会触发客户端超时。`wait_instruction` 仍保留阻塞等待能力：默认等待 20 秒，最长可传入 600 秒。DeepSeek Harness 的 MCP 连接器默认每次工具调用只等 60,000 毫秒（60 秒），默认的 20 秒已在这个范围内，不会再被默认客户端超时掐断。只有显式传入更长的 `timeout_seconds`（例如 240 秒或 600 秒）时，才需要把 DSH 对这个 MCP 服务器的工具调用超时设为大于 600 秒，例如 `660000` 毫秒。
 
 在 DSH 当前 profile 的 `cordis.patch.yml` 中，为 `agent-notify` 这一条 MCP 配置加上 `toolCallTimeoutMs: 660000`（仅在需要显式长等待时）。完整条目示例（启动命令和脚本路径按本机情况修改）：
 
@@ -315,7 +317,7 @@ python agent_notify.py unregister my-project
 
 ## 可选伴随插件：DeepSeek Harness 会话唤醒
 
-`dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，v0.7.0 起由 `dsh-agent-notify` 改名而来）是 v0.4.0 新增、v0.4.1 与 v0.5.0 完善的 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取；同时用暂停开关、控制抑制、启动积压与窗口预算避免打扰。v0.5.0 起，同一个设置页还可读取、保存核心 `config.json` 的邮件设置并发起测试发信。它专供 Muse 派活给 DSH 使用：Muse 通过专属邮箱接收通知并派发指令，DSH 在本机执行；它不替代核心 Agent Notify，也不需要其他 MCP 客户端安装。
+`dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，v0.7.0 起由 `dsh-agent-notify` 改名而来）是 v0.4.0 新增、v0.4.1 与 v0.5.0 完善的 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取；同时用暂停开关、控制抑制、启动积压与窗口预算避免打扰。v0.5.0 起，同一个设置页还可读取、保存核心 `config.json` 的邮件设置并发起测试发信。v0.8.0 起，唤醒消息提示会话用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取指令正文，执行完用 `notify` 回报后停下，不再在会话里等待下一条指令。它专供 Muse 派活给 DSH 使用：Muse 通过专属邮箱接收通知并派发指令，DSH 在本机执行；它不替代核心 Agent Notify，也不需要其他 MCP 客户端安装。
 
 它是 DSH 的伴随插件，不是新的 MCP server，也不替代上一节的核心 MCP server。只使用其他 MCP 客户端，或者不需要自动唤醒时，可以完全不安装它。插件默认关闭。
 
@@ -360,7 +362,7 @@ python agent_notify.py unregister my-project
 - **保存即热生效**：开关、数据目录与映射的修改直接应用到运行中的插件，无需禁用再启用或重新加载 DSH；保存被拒绝（如版本冲突）时页面会提示。
 - 设置由 DSH 写入当前 profile 的 Cordis patch，写入的是 `- id: muse-dispatch` 的覆盖条目（`name: 'dsh-muse-dispatch'`）。手写的同名 `- insert:` 条目会与插件包自带的默认条目重复，设置页能显示但保存会被 DSH 拒绝（`settings/rejected ... is overridden by a home patch or command-line overlay`）；把它改成覆盖条目即可。也可以继续手写覆盖条目（`enabled`、`paused`、`dataDir`、`projects`），但推荐使用设置页。旧版 `agent-notify-wake` / `dsh-agent-notify` 的覆盖条目用 `migrate-dsh-plugin` 迁移（见上文）。
 - `projects` 的键是小写项目名，且必须已在核心登记；值是现有 DSH 会话 id。多个项目独立检查。没有可用映射或映射冲突时不会唤醒任何人，并记录可见警告。
-- 核心 MCP 连接器仍须保持可用，真正的领取由 `wait_instruction` 完成。
+- 核心 MCP 连接器仍须保持可用，真正的领取由 `wait_instruction`（`timeout_seconds=0` 非阻塞）完成。
 
 #### 邮件通知设置（v0.5.0）
 
@@ -381,11 +383,11 @@ python agent_notify.py unregister my-project
 - 以核心状态为准：`seen_ids`、`consumed_ids` 或 `pending` 中已有的指令视为已领取；过期、非法的指令行忽略。真正的领取与确认仍由核心 `wait_instruction` 完成，插件不改写状态、指令文件或登记表。
 - 只有 `type` 为 `instruction` 的未领取、未过期指令才是唤醒候选；`stop` 与 `wait_user` 本身从不触发唤醒。
 - **控制抑制**：一条 `stop` 或 `wait_user` 被核心领取（其 id 出现在 `consumed_ids` 中）后，插件记录该控制；在它之后出现新的普通指令（`instruction`，行号更大，无论该指令是否已领取或过期）之前，不唤醒、不提示、不计预算。抑制记录持久化在运行时状态文件里，跨插件重启/重载有效。
-- **启动积压**：插件启动或重载后首次成功评估某个项目时，若已存在未领取的普通指令且运行时状态里没有该项目的积压记录，就把这些指令记为启动积压。此时最多向空闲会话提交一次启动提示（告知先询问用户并等待确认，不要调用 `wait_instruction` 或直接执行）；提示计入窗口预算与重试节奏，成功一次后不再唤醒或提示，直到积压中的指令全部被领取；此后新到的普通指令恢复正常唤醒。积压判定只在首次成功评估时做一次，结果持久化。
+- **启动积压**：插件启动或重载后首次成功评估某个项目时，若已存在未领取的普通指令且运行时状态里没有该项目的积压记录，就把这些指令记为启动积压。此时最多向空闲会话提交一次启动提示（告知先询问用户并等待确认，不要直接执行；用户确认后用 `wait_instruction`（`timeout_seconds=0`）领取）；提示计入窗口预算与重试节奏，成功一次后不再唤醒或提示，直到积压中的指令全部被领取；此后新到的普通指令恢复正常唤醒。积压判定只在首次成功评估时做一次，结果持久化。
 - **窗口预算**：每个项目在任意 10 分钟滑动窗口内最多 3 次唤醒或启动提示尝试（包括失败；忙碌会话不计次也不占预算）。预算时间戳持久化，跨插件重启/重载有效。同一批未领取指令仍保留进程内的 2 次尝试上限：首次后至少冷却 30 秒，第二次还须距首次至少 120 秒；无法解析会话、会话不可用或 `steer` 被拒绝都算一次尝试。
 - 只唤醒状态为 `idle` 的映射会话；忙碌或暂停的会话跳过本次检查，不计尝试次数。
 - 运行时状态文件 `<dataDir>/.dsh-muse-dispatch/wake-state.json` 采用同目录临时文件 + fsync + rename 原子写入。文件缺失视为空状态；文件损坏或不可读时插件保守失败：暂停全部自动唤醒、不覆盖该文件、限频（60 秒）记录警告，修复或删除该文件后自动恢复。暂停时完全不读写该文件（恢复时的清除除外）。
-- 唤醒消息只包含项目名和 `wait_instruction` 调用提示，不包含指令正文；`source.kind` 为 `user`。普通唤醒文案为 `[Agent Notify] <project> 有新指令，请用 wait_instruction 领取执行。`；启动积压提示文案为 `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。`
+- 唤醒消息只包含项目名和 `wait_instruction` 调用提示，不包含指令正文；`source.kind` 为 `user`。普通唤醒文案为 `[Agent Notify] <project> 有新指令，请用 wait_instruction（timeout_seconds=0）领取执行；执行完用 notify 回报后停下，不要等待。`；启动积压提示文案为 `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要直接执行；用户确认后用 wait_instruction（timeout_seconds=0）领取。` 唤醒消息本身不携带指令正文，也不要求会话阻塞等待；没有收到唤醒的会话保持停下，不轮询。
 - 唤醒监控不会发邮件或调用 `notify`，也不会创建会话或自动确认指令；只有用户在设置页点击「发送测试邮件」时才会调用核心 `test-mail` 真实发一封测试邮件。禁用或卸载它只停止唤醒，不影响核心 MCP 工具与待处理指令。
 - 它不是通用的后台调度器，只在运行中的 DSH 内工作，也不适用于其他 MCP 客户端。
 
@@ -400,6 +402,8 @@ v0.5.0 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：
 v0.6.0 在同一 Windows、时区 +09:00 环境做了隔离实测：临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG` 与临时登记项目 `tmp-wait20`（未绑定路径）。MCP stdio 服务版本 0.6.0，`tools/list` 的 `wait_instruction` schema `timeout_seconds` 默认值为 20、描述为「至多等 20 秒（上限 600）」；`tools/call wait_instruction` 只传 `project` 时约 20.0 秒返回 `{"status":"timeout"}`（未被截断），显式 `timeout_seconds: 0` 约 0.00 秒返回；CLI `wait tmp-wait20` 约 20.1 秒、`--timeout 1` 约 1.1 秒、`--timeout 0` 约 0.1 秒，均返回 `{"status":"timeout"}`；`doctor --no-network` 退出码 0，输出「默认等待 20 秒」「上限 600 秒」「toolCallTimeoutMs: 660000」提醒与版本 0.6.0。未读取真实 `config.json`、未改动真实数据目录与映射，临时资产已清理。Node 测试 46 项、Python 测试 173 项通过。
 
 v0.7.0 改名验收（隔离）：在临时 DSH home 与临时 profile 中模拟旧版 profile（`package.json` 依赖 `link:` 旧目录、bundles 含旧包名、`cordis.patch.yml` 含旧覆盖条目与项目映射、旧 `.dsh-agent-notify/wake-state.json`），`migrate-dsh-plugin` 预演不写任何文件、不新增备份；`--apply` 后依赖键与链接路径、bundle、覆盖条目 id/name 均改为新名，`config` 与映射原样保留，旧条目备份为 `*.bak-<时间戳>`，旧状态复制到 `.dsh-muse-dispatch/wake-state.json` 且旧文件保留；再次运行报告“没有需要迁移的改动”且不新增备份；含旧行 id 的 `insert` 条目、home patch 冲突、同名依赖版本冲突均中止提示。Python 测试 187 项、Node 测试 46 项通过；全程未读取真实 `config.json`、未改动真实 profile 与映射。真实 profile 的迁移另行按上文步骤执行。
+
+v0.8.0 新等待机制验收（隔离）：使用临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG`（不存在）与临时登记项目 `accept-flow`（临时路径）；核对新生成的 `AGENTS.md` 协议片段包含“`notify` 后停下、不要调用 `wait_instruction` 等待、不要续等或轮询、保持停下”与“`wait_instruction`（`timeout_seconds=0`）非阻塞领取/确认”；写入两条 `instruction` 后，`wait_instruction` 传 `timeout_seconds=0` 立即返回第一条正文（`status: ok`，不阻塞），未 ack 时再次调用返回同一条 pending；带 `ack_id` 且 `timeout_seconds=0` 调用一次完成确认并返回第二条正文，不丢指令；再次带 `ack_id` 且无后续指令立即返回 `{"status":"timeout"}`；`state.json` 的 `consumed_ids` 含两条、`pending` 清空；随后再调用 `timeout_seconds=0` 立即返回 `timeout`（无轮询）。默认等待仍为 20 秒（工具 schema 默认值 20）。Python 测试 188 项、Node 测试 46 项通过；未读取真实 `config.json`、未改动真实数据目录与映射，临时资产已清理。
 
 要停用插件，在 DSH 插件页关闭它的开关或打开暂停开关即可；要移除，选卸载/删除插件并确认 profile 中不再有 `muse-dispatch` 配置。删除插件不会删除核心项目数据。
 
@@ -457,6 +461,8 @@ v0.7.0 改名验收（隔离）：在临时 DSH home 与临时 profile 中模拟
 
 ## 工具：`wait_instruction`
 
+> 新协作流程（v0.8.0）：agent 在 `notify` 回报后停下；被 `dsh-muse-dispatch` 唤醒后调用本工具并传 `timeout_seconds=0`，非阻塞领取指令正文，执行完再带 `ack_id` 调用一次确认，随后 `notify` 回报并停下。`wait_instruction` 仍保留阻塞等待与默认 20 秒，供人工/兼容用途使用。
+
 ### 参数
 
 | 参数 | 必填 | 说明 |
@@ -465,7 +471,7 @@ v0.7.0 改名验收（隔离）：在临时 DSH home 与临时 profile 中模拟
 | `timeout_seconds` | 否 | 本次最多等待秒数，默认 20，最大 600；`0` 只检查一次不等待；超过 600 按 600 处理 |
 | `ack_id` | 否 | 要确认的指令 ID；确认已执行的 `instruction`，对已消费 ID 幂等 |
 
-项目必须已登记（或 `projects.json` 缺失时所在的旧项目可按自动补登记规则识别）。0.3.0 的 `wait_instruction` 不会对未登记项目自动登记。同一个项目同时只允许一个等待者，重复等待返回错误；状态文件锁或等待锁等待超过约 5 秒返回错误，本次不执行。
+项目必须已登记（或 `projects.json` 缺失时所在的旧项目可按自动补登记规则识别）。0.3.0 的 `wait_instruction` 不会对未登记项目自动登记。同一个项目同时只允许一个等待者，重复等待返回错误；状态文件锁或等待锁等待超过约 5 秒返回错误，本次不执行。`timeout_seconds=0` 时只做一次扫描并立即返回，不等待、不续等；若锁正被其他等待者占用则按上述规则返回错误。
 
 ### 指令文件
 
@@ -484,7 +490,7 @@ v0.7.0 改名验收（隔离）：在临时 DSH home 与临时 profile 中模拟
 | `expires_at` | 否 | 带时区的 ISO 8601 时间；不填时默认 `ts` 加 24 小时 |
 | `reply_to` | 否 | 非空字符串；存在时原样带回给调用方 |
 
-- `instruction`：返回给 agent 后保存在 `pending` 中，执行完应带 `ack_id` 再调用 `wait_instruction`；未确认前再次等待会返回同一条（若未过期）。pending 过期后 ack 幂等处理并清除。
+- `instruction`：返回给 agent 后保存在 `pending` 中，执行完应带 `ack_id` 再调用 `wait_instruction`（新流程传 `timeout_seconds=0`）；未确认前再次领取会返回同一条（若未过期）；若同一次调用既确认了上一条又扫描到下一条 `instruction`，会在返回结果中一并返回下一条，不会丢失。pending 过期后 ack 幂等处理并清除。
 - `wait_user`、`stop`：返回时即标记已消费，不需要 ack；对已消费 ID 的重复确认幂等接受。调用方收到后按约定停止或转为等用户。
 - 指令过期、重复 ID、坏 JSON、坏 UTF-8、半行、文件变短等会被安全处理或跳过，并在项目 `log.md` 记录警告。
 - `reply_to` 的业务含义由调用方核对；服务端只原样带回，不验证它与某条通知匹配。调用方约定“不符即停”时应自行比较并停止。
@@ -495,7 +501,7 @@ v0.7.0 改名验收（隔离）：在临时 DSH home 与临时 profile 中模拟
 ```json
 {
   "project": "agent-notify",
-  "timeout_seconds": 20
+  "timeout_seconds": 0
 }
 ```
 
@@ -505,19 +511,19 @@ v0.7.0 改名验收（隔离）：在临时 DSH home 与临时 profile 中模拟
 {"status":"ok","id":"20270101-001","type":"instruction","text":"请先运行测试再提交报告。","reply_to":"20270101-193000-a1b2c3"}
 ```
 
-没有指令且等待超时时返回 `{"status":"timeout"}`。若 `timeout_seconds` 超过 600 被按 600 处理，超时结果附带 `"clamped":true` 和 `"timeout_seconds":600`。
+没有指令且等待超时时返回 `{"status":"timeout"}`。`timeout_seconds=0` 且没有可领取指令时立即返回 `{"status":"timeout"}`；阻塞等待时省略该参数默认 20 秒。若 `timeout_seconds` 超过 600 被按 600 处理，超时结果附带 `"clamped":true` 和 `"timeout_seconds":600`。
 
 执行完 `instruction` 后确认：
 
 ```json
 {
   "project": "agent-notify",
-  "timeout_seconds": 20,
+  "timeout_seconds": 0,
   "ack_id": "20270101-001"
 }
 ```
 
-确认先处理 `ack_id`，再检查是否有下一条可返回指令；没有时再等待。未知或与当前 `pending` 不匹配的 `ack_id` 返回参数错误且不修改状态；已消费 ID 重复确认幂等接受。取消通知会中止等待且不写响应；客户端关闭输入时 server 不返回等待响应并正常退出。
+确认先处理 `ack_id`，再检查是否有下一条可返回指令；`timeout_seconds=0` 时没有可领取指令立即返回 `{"status":"timeout"}`，正数时继续等待。未知或与当前 `pending` 不匹配的 `ack_id` 返回参数错误且不修改状态；已消费 ID 重复确认幂等接受。取消通知会中止等待且不写响应；客户端关闭输入时 server 不返回等待响应并正常退出。
 
 ## 发送行为与失败处理
 
@@ -572,12 +578,13 @@ Python 核心测试覆盖：
 - 0.4.1 / 0.5.0 的版本号、`doctor` 标记与 `test-mail` 子命令：真实发送一封测试邮件但不写状态、日志或限流记录，失败脱敏。
 - 0.6.0 的默认等待 20 秒：常量、MCP 工具 schema 默认值与描述、`_validate_wait_arguments` 缺省值、CLI `wait` 默认与帮助、缺省执行路径读取常量，以及 `tools/list` 快照、`doctor` 提醒与协议模板标记同步。
 - 0.7.0 的 `migrate-dsh-plugin`：`package.json` 依赖键/`link:` 路径/`bundles` 迁移与冲突处理，`cordis.patch.yml` 旧覆盖条目改写与 config 原样保留、旧新条目合并去重（两种顺序）、insert 含插件行 id 与 home patch 冲突中止，dry-run 不写文件、`--apply` 备份与原子写入、CRLF/BOM 保留、旧 wake-state 复制与冲突跳过、幂等、CLI 参数与不依赖 `config.json`。
+- 0.8.0 的「回报后停下、唤醒后非阻塞领取」流程：协议模板新文案（含 `timeout_seconds=0`、`notify` 后停下、不续等/不轮询、`ack_id` 确认）、`tools/list` 快照更新、`doctor` 提醒与工具描述同步；`wait_instruction(timeout_seconds=0)` 立即返回指令或 timeout；`ack_id` 确认时扫描到下一条 `instruction` 一并返回、不丢失。
 
 `dsh-muse-dispatch` 的 46 项 Node 测试覆盖：
 
 - 配置默认关闭与 `paused` 默认值、`dataDir`/项目名/会话 ID 校验、冲突映射禁用与无映射警告、严格校验（设置页使用）；
 - 未领取指令收集、过期/已领取/非法行过滤、半行与 CRLF、损坏状态和文件读取错误；
-- 唤醒消息只含项目名与调用提示、不泄漏指令正文，启动积压提示文案；
+- 唤醒消息只含项目名与调用提示（`wait_instruction（timeout_seconds=0）`）、不泄漏指令正文，启动积压提示文案（用户确认后用 `timeout_seconds=0` 领取）；
 - 空闲会话唤醒、冷却、两次尝试上限与重试间隔、非空闲不计次数、刷新批次重置、确认后清空、解析失败与异常日志脱敏；
 - 多项目隔离、数据错误只记一次、停止后的定时器清理、`apply` 生命周期、volatile 配置热更新与无效更新保留上一份有效配置；
 - 只读登记项目路由与登记表读取规则；
@@ -647,7 +654,7 @@ v0.3.1 的 `setup` 向导目前只由模拟测试覆盖，尚未在本机以真�
 - 核心本身没有图形界面、通知队列、失败补发、跨机器同步或远程推送；指令来自本地文件。
 - 可选的 `dsh-muse-dispatch` 依赖 DeepSeek Harness 0.4.x 的宿主接口，升级 DSH 后可能需要适配；它不是通用 watcher。它只尝试唤醒已映射的现有空闲会话，不保证 agent 一定执行指令；同一批指令尝试 2 次后停止，直到未领取指令集合变化或插件重启/重载。
 - `wait_instruction` 的 `wake_command` 是显式本机 CLI 触发，不是常驻 watcher；直接子进程超时会被终止，但其派生的后台进程不保证终止。
-- `wait_instruction` 同一项目同时只允许一个等待者；超时不会自动重试或续等，由调用方决定是否续等。
+- 新协作流程不使用阻塞等待：`notify` 回报后停下，不续等不轮询；唤醒后传 `timeout_seconds=0` 非阻塞领取，返回 `{"status":"timeout"}` 即停下，等待下一条由插件唤醒触发。`wait_instruction` 的阻塞等待仅保留给人工/兼容用途，同一项目同时只允许一个等待者；超时不会自动重试，由调用方决定是否继续等待。
 - `notify` 的 5 分钟限流和项目登记状态都按本地数据目录计算，不跨机器共享。
 - 登记表/项目状态/日志损坏时不会静默覆盖；需要按错误提示保留文件后人工或后续版本修复。
 - `project` 路径绑定只校验目录存在，不验证目录归属或是否被其他项目占用。

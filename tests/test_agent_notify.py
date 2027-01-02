@@ -1,4 +1,4 @@
-"""Agent Notify v0.7.0 的单元测试、CLI 与协议集成测试。
+"""Agent Notify v0.8.0 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -102,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.7.0")
+        self.assertEqual(an.__version__, "0.8.0")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -983,7 +983,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.7.0"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.8.0"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1033,18 +1033,20 @@ class ProtocolTests(TemporaryProjectMixin):
 
     def test_v03_tools_schema_matches_v02_compact_json_snapshot(self) -> None:
         # v0.2.0（提交 de6ff64）的 tools/list result 紧凑序列化快照；
-        # v0.6.0 默认等待改 20 秒后为 1922 UTF-8 字节 / 1390 字符。
+        # v0.6.0 默认等待改 20 秒；v0.8.0 改等待机制（wait_instruction 描述
+        # 补充「新协作流程不等待，请传 timeout_seconds=0 只领取不等待」）后
+        # 为 2017 UTF-8 字节 / 1435 字符。
         # 任何 schema、描述、字段顺序变化都必须显式更新。
         response = an.handle_request(self.request("tools/list", {}))
         serialized = json.dumps(
             response["result"], ensure_ascii=False, separators=(",", ":")
         )
         raw = serialized.encode("utf-8")
-        self.assertEqual(len(raw), 1922)
-        self.assertEqual(len(serialized), 1390)
+        self.assertEqual(len(raw), 2017)
+        self.assertEqual(len(serialized), 1435)
         self.assertEqual(
             hashlib.sha256(raw).hexdigest(),
-            "66c3d86ab0959593da0778d6db859e51a0dc4bc5ad50f42a4d321dd4acf3b97e",
+            "3f6ff56573982e53baf41d0eaf2bde33bcc853f1fb3972cea2b93e06ad9ff763",
         )
 
     def test_unknown_method_returns_standard_error_and_keeps_serving(self) -> None:
@@ -1245,7 +1247,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.7.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.8.0")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -1816,6 +1818,23 @@ class WaitInstructionTests(TemporaryProjectMixin):
             self.wait(ack_id="i-other")
         self.assertIn("不匹配", str(caught.exception))
         self.assertEqual(self.read_state()["pending"]["id"], "i-1")
+
+    def test_ack_returns_next_instruction_without_blocking(self) -> None:
+        self.append_instruction(self.instruction("i-1", text="第一条"))
+        self.append_instruction(self.instruction("i-2", text="第二条"))
+        first = json.loads(self.wait())
+        self.assertEqual(first["id"], "i-1")
+        started = time.monotonic()
+        result = self.wait(ack_id="i-1")
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 1.0)
+        payload = json.loads(result)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["id"], "i-2")
+        self.assertEqual(payload["text"], "第二条")
+        state = self.read_state()
+        self.assertIn("i-1", state["consumed_ids"])
+        self.assertEqual(state["pending"]["id"], "i-2")
 
     def test_timeout_zero_returns_immediately(self) -> None:
         started = time.monotonic()
@@ -3078,14 +3097,25 @@ class V03RegistrationCoverageTests(TemporaryProjectMixin):
             "`wait_instruction`",
             "`notify`",
             "`ack_id`",
-            "续等 2 次",
-            "每次等待默认 20 秒",
+            "timeout_seconds=0",
+            "后停下",
+            "不要调用 `wait_instruction` 等待",
+            "非阻塞领取指令正文并执行",
+            "Muse 派活插件",
+            "若没有收到唤醒，保持停下",
             "commit",
             "push",
             "config.json",
             "密码",
         ):
             self.assertIn(expected, protocol)
+        for unexpected in (
+            "续等 2 次",
+            "超时后最多续等",
+            "每次等待默认 20 秒",
+            "等待指导",
+        ):
+            self.assertNotIn(unexpected, protocol)
 
     def test_unregistered_notify_and_wait_have_no_side_effects(self) -> None:
         with mock.patch.object(
@@ -3428,12 +3458,14 @@ class V03DoctorCoverageTests(TemporaryProjectMixin):
         self.assertEqual(code, 1, report)
         self.assertIn("[失败] Python 版本", report)
         for marker in (
-            "默认等待 20 秒",
+            "默认 20 秒",
+            "timeout_seconds=0",
+            "非阻塞领取",
             "600",
             "660000",
             "notify",
             "wait_instruction",
-            "0.7.0",
+            "0.8.0",
         ):
             self.assertIn(marker, report)
 

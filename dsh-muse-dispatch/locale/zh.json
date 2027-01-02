@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Muse派活",
-    "description": "Muse派活是 Agent Notify 的可选 DeepSeek Harness 插件，专供 Muse 派活给 DSH：定时查看你明确映射到现有 DSH 会话的 Agent Notify 项目文件。当映射会话空闲，且项目里有尚未过期、wait_instruction 尚未送达的指令时，插件让该会话调用 wait_instruction 领取指令。它不读取通知配置、不发邮件、不新建会话，也不把指令标记为已消费。需要同一 Harness 已挂载 Agent Notify MCP server。每 5 秒检查一次，同一批未领取指令最多尝试唤醒两次。关闭插件即可停止全部轮询。"
+    "description": "Muse派活是 Agent Notify 的可选 DeepSeek Harness 插件，专供 Muse 派活给 DSH：定时查看你明确映射到现有 DSH 会话的 Agent Notify 项目文件。当映射会话空闲，且项目里有尚未过期、wait_instruction 尚未送达的指令时，插件唤醒该会话，由会话用 wait_instruction（timeout_seconds=0）非阻塞领取指令正文并执行，执行完用 notify 回报后停下。它不读取通知配置、不发邮件、不新建会话，也不把指令标记为已消费。需要同一 Harness 已挂载 Agent Notify MCP server。每 5 秒检查一次，同一批未领取指令最多尝试唤醒两次。关闭插件即可停止全部轮询。"
   }
 }

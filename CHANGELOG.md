@@ -2,6 +2,22 @@
 
 本项目采用语义化版本号。以下记录从 0.1.0 开始。
 
+## [0.8.0] - 2027-01-02
+
+### 变更
+
+- 新协作流程「回报后停下」：协议模板与文档改为 agent 调用 `notify` 回报后停下——不要调用 `wait_instruction` 等待，不要续等或轮询；被 `dsh-muse-dispatch` 唤醒后，会话用 `wait_instruction(project, timeout_seconds=0)` 非阻塞领取指令正文并执行，执行完用 `wait_instruction(project, timeout_seconds=0, ack_id=<id>)` 确认，再调用 `notify` 回报并停下。
+- `wait_instruction` 保留阻塞等待能力与默认 20 秒、上限 600 秒，供人工/兼容用途使用；`timeout_seconds=0` 立即返回可领取的指令或 `{"status":"timeout"}`，不等待也不自动续等。
+- 同步更新 `WAIT_TOOL_DEFINITION`、`doctor` 提醒、CLI `wait` 帮助与协议模板文案；模板说明 `ack_id` 与返回下一条指令的行为，以及未收到唤醒时保持停下、不要轮询。
+- `dsh-muse-dispatch` 普通唤醒文案改为 `[Agent Notify] <project> 有新指令，请用 wait_instruction（timeout_seconds=0）领取执行；执行完用 notify 回报后停下，不要等待。`；启动积压提示改为 `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要直接执行；用户确认后用 wait_instruction（timeout_seconds=0）领取。`；设置页语言包与中英文 README 同步。
+- 核心与插件版本统一为 `0.8.0`；wake-state schema 仍为 `version: 1`；`stop`/`wait_user` 抑制、启动积压、窗口预算与去重规则不变。
+- 已登记项目的 `AGENTS.md` 片段不会自动重写（已有开始标记即跳过）；v0.8.0 之前登记的项目需人工把旧片段替换为新片段，或删掉旧片段后重新 `register`。
+
+### 测试与验收
+
+- Python 测试 188 项通过（新增 0.8.0 断言：协议模板新文案、`tools/list` 快照、`doctor` 提醒、工具描述，以及 `timeout_seconds=0` 非阻塞领取/确认并返回下一条指令）；Node 测试 46 项通过（唤醒与积压新文案）。
+- 隔离验收（临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG`、临时登记项目）：验证新协议模板文案、写入两条 `instruction`、`timeout_seconds=0` 立即领取、未 ack 重复领取同一 pending、一次 ack 调用返回下一条指令不丢失、无后续指令立即 `timeout`、`consumed_ids`/`pending` 状态正确、停下后无轮询。未读取或修改真实 `config.json`、真实数据目录与映射；临时资产已清理。
+
 ## [0.7.0] - 2027-01-02
 
 ### 变更

@@ -5,7 +5,8 @@
  *
  * The plugin watches Agent Notify's local project files. When a mapped
  * session is idle and the project has unclaimed, unexpired instructions, it
- * asks that session to call the existing wait_instruction MCP tool. The
+ * wakes that session, which claims the instruction text with the existing
+ * wait_instruction MCP tool in non-blocking mode (timeout_seconds=0). The
  * settings page also edits the core's mail settings (config.json) and can ask
  * the core to send a test mail; the SMTP password is write-only and never
  * returned to the page or logged. It never writes session/instruction data.
@@ -1261,15 +1262,16 @@ export function collectUnclaimed(dataDir, project, nowMs) {
 
 /**
  * Build the follow-up message injected into a mapped session. It deliberately
- * contains only the project name and a pointer to wait_instruction; the
- * instruction body never enters this plugin's message or logs.
+ * contains only the project name and a pointer to wait_instruction
+ * (timeout_seconds=0); the instruction body never enters this plugin's
+ * message or logs.
  *
  * @param {string} project
  */
 export function buildWakeMessage(project) {
   const content = Object.freeze([Object.freeze({
     type: 'text',
-    text: `[Agent Notify] ${project} 有新指令，请用 wait_instruction 领取执行。`,
+    text: `[Agent Notify] ${project} 有新指令，请用 wait_instruction（timeout_seconds=0）领取执行；执行完用 notify 回报后停下，不要等待。`,
   })]);
   return Object.freeze({
     id: randomUUID(),
@@ -1291,7 +1293,7 @@ export function buildBacklogHintMessage(project, count) {
   const n = Number.isInteger(count) && count > 0 ? count : 1;
   const content = Object.freeze([Object.freeze({
     type: 'text',
-    text: `[Agent Notify] ${project} 启动时检测到 ${n} 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。`,
+    text: `[Agent Notify] ${project} 启动时检测到 ${n} 条未领取指令，请先提示用户并等待确认，不要直接执行；用户确认后用 wait_instruction（timeout_seconds=0）领取。`,
   })]);
   return Object.freeze({
     id: randomUUID(),
