@@ -4,12 +4,12 @@
 
 Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：当 AI agent 完成任务、卡住、失败或需要人确认时，可以通过邮件把结果主动通知到外部收件人；项目负责人也可以通过本地指令通道给 agent 下达下一步指令，不必等人传话。
 
-当前版本为 **0.9.0**。它提供两个工具：可像以前一样通过 MCP 连接器挂载，v0.9.0 起也可由伴随插件 `dsh-muse-dispatch` 直接注册为 DeepSeek Harness 原生工具（`notify` 与 `wait_instruction`）：
+当前版本为 **0.9.1**（核心；伴随插件 `dsh-muse-dispatch` 未改代码，仍为 0.9.0）。它提供两个工具：可像以前一样通过 MCP 连接器挂载，v0.9.0 起也可由伴随插件 `dsh-muse-dispatch` 直接注册为 DeepSeek Harness 原生工具（`notify` 与 `wait_instruction`）：
 
 - `notify`：发送邮件通知；可选绑定已登记项目，写入项目存档并返回通知编号。
 - `wait_instruction`：领取已登记项目的下一条负责人指令（新协作流程用 `timeout_seconds=0` 非阻塞领取），并用 `ack_id` 确认已执行的指令；仍保留阻塞等待能力（默认 20 秒）。
 
-0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件（当时名为 `dsh-agent-notify`），用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令；0.6.0 将 `wait_instruction` 的默认等待从 240 秒改为 20 秒（上限 600 秒与显式 `timeout_seconds` 不变，CLI `wait`、`doctor` 提醒与协作协议同步，配合唤醒插件可让空闲会话被直接叫醒）；0.7.0 将伴随插件改名为 `dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，行 id `muse-dispatch`，路由 `/muse-dispatch/...`，运行时状态目录 `.dsh-muse-dispatch/`），核心与插件统一版本 0.7.0，并新增 `migrate-dsh-plugin` 子命令，用于把 DSH profile 从旧插件平滑迁移到新插件；0.8.0 改为「`notify` 回报后停下、不等待/不续等，新指令由 `dsh-muse-dispatch` 唤醒插件触发后用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取正文」的协作流程，协议模板、唤醒/积压文案、工具说明、`doctor` 提醒与文档同步，核心与插件统一版本 0.8.0（`wait_instruction` 的阻塞等待与默认 20 秒保留给人工/兼容用途）；0.9.0 为伴随插件新增原生工具注册（`nativeTools`）：插件直接把 `notify` 与 `wait_instruction` 注册为 DeepSeek Harness 原生工具，无需再手动添加 MCP 连接器；插件 Config 默认 `nativeTools: false` 保持升级行为不变，新装模板 `cordis.patch.yml` 默认 `nativeTools: true`（唤醒监控仍需在设置页配置数据目录并启用），核心与插件统一版本 0.9.0。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
+0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件（当时名为 `dsh-agent-notify`），用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）；0.5.0 在插件设置页新增邮箱设置区（读取、保存核心 `config.json` 的发信/收件邮箱、授权码与 SMTP 参数，并发送测试邮件），核心新增 `test-mail` 子命令；0.6.0 将 `wait_instruction` 的默认等待从 240 秒改为 20 秒（上限 600 秒与显式 `timeout_seconds` 不变，CLI `wait`、`doctor` 提醒与协作协议同步，配合唤醒插件可让空闲会话被直接叫醒）；0.7.0 将伴随插件改名为 `dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，行 id `muse-dispatch`，路由 `/muse-dispatch/...`，运行时状态目录 `.dsh-muse-dispatch/`），核心与插件统一版本 0.7.0，并新增 `migrate-dsh-plugin` 子命令，用于把 DSH profile 从旧插件平滑迁移到新插件；0.8.0 改为「`notify` 回报后停下、不等待/不续等，新指令由 `dsh-muse-dispatch` 唤醒插件触发后用 `wait_instruction`（`timeout_seconds=0`）非阻塞领取正文」的协作流程，协议模板、唤醒/积压文案、工具说明、`doctor` 提醒与文档同步，核心与插件统一版本 0.8.0（`wait_instruction` 的阻塞等待与默认 20 秒保留给人工/兼容用途）；0.9.0 为伴随插件新增原生工具注册（`nativeTools`）：插件直接把 `notify` 与 `wait_instruction` 注册为 DeepSeek Harness 原生工具，无需再手动添加 MCP 连接器；插件 Config 默认 `nativeTools: false` 保持升级行为不变，新装模板 `cordis.patch.yml` 默认 `nativeTools: true`（唤醒监控仍需在设置页配置数据目录并启用），核心与插件统一版本 0.9.0；0.9.1 为核心修复（伴随插件未改代码，仍为 0.9.0）：`wait_instruction` 读取指令时校验已读前缀的 SHA-256（`state.json` 的 `instructions_prefix_sha256`），文件被重写插入新指令、同长度改写或变短时自动把偏移归零从头重扫并记警告，不再因旧字节偏移吞掉新指令或误报坏行（详见下文「工具：`wait_instruction`」）。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
 
 ## 适用场景
 
@@ -420,6 +420,8 @@ v0.8.0 新等待机制验收（隔离）：使用临时 `AGENT_NOTIFY_DATA_DIR`�
 
 v0.9.0 原生工具验收（隔离）：在临时 DSH home/profile（复制现有 profile 并启用 `nativeTools: true`）、临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG`（配假 SMTP `127.0.0.1:2526`）与临时登记项目 `tmp-native` 下启动隔离的 DSH 桌面实例（独立 user-data 目录）；隔离会话的模型直接调用原生 `wait_instruction`（`project=tmp-native`、`timeout_seconds=0`）并返回 `{"status":"timeout"}`，直接调用原生 `notify`（`project=tmp-native`、`task=native-tool-smoke`、`status=done`）返回通知编号 `20270102-142212-a791a3`，假 SMTP 收到该邮件（`tmp-native/log.md` 与 `state.json` 的限流记录同步写入）。Python 测试 189 项、Node 测试 61 项通过；全程未读取真实 `config.json`，未改动真实 profile 配置与映射；真实数据目录仅由运行中的真实实例自身正常更新 wake-state（验收未写入）。隔离实例已停止，临时资产已清理。
 
+v0.9.1 指令文件重写修复验收（隔离）：临时 `AGENT_NOTIFY_DATA_DIR`、临时 `AGENT_NOTIFY_CONFIG` 与临时登记项目 `accept-offset`（未触碰真实数据与真实 state）。写入第一条指令并送达确认后，把文件写成「旧指令 + 重复行」，`state.json` 记录 offset=344 与前缀哈希；再重写为「旧指令 + 新指令（id `accept-new-001`）+ 重复行」（新文件 529 字节），旧 offset 344 正好落在新指令行中间。插件 `collectUnclaimed` 返回 `accept-new-001`；核心 `wait` 从头重扫并正确送达该指令，`log.md` 含「指令文件已被重写（已读位置之前的内容发生变化）」、无「坏行」，state offset=357 且前缀哈希匹配；pending 期间插件视图为空；随后追加第三条指令（`instr-20270102-152645-ef87af`）走增量路径，插件视图与 `wait --ack-id` 均返回它，重写警告只出现一次。Python 测试 198 项、Node 测试 61 项通过；临时目录已清理。
+
 要停用插件，在 DSH 插件页关闭它的开关或打开暂停开关即可；要移除，选卸载/删除插件并确认 profile 中不再有 `muse-dispatch` 配置。删除插件不会删除核心项目数据。
 
 ## 工具：`notify`
@@ -472,7 +474,7 @@ v0.9.0 原生工具验收（隔离）：在临时 DSH home/profile（复制现�
 - 每次调用生成通知编号 `YYYYMMDD-HHMMSS-<6位十六进制随机数>`，并随成功结果返回。
 - 同一项目、同一任务、同一状态在 5 分钟内重复调用会被拒绝，不发送邮件；不同任务、不同状态或不同项目分别计数。未提供 `project` 时也按“任务 + 状态”在数据目录根下计数。
 - SMTP 发送失败时回滚本次限流预占（仅当状态仍属于本次通知），并在项目日志追加发送失败结果；若项目日志或状态回滚失败，返回错误会一并说明。
-- 状态文件 `state.json` 与锁文件由 server 维护，不要手工编辑。状态文件损坏时返回错误并保留原文件，不静默覆盖；项目日志损坏时返回可读错误而不是覆盖日志。
+- 状态文件 `state.json` 与锁文件由 server 维护，不要手工编辑。状态文件损坏时返回错误并保留原文件，不静默覆盖；项目日志损坏时返回可读错误而不是覆盖日志。`state.json` 中的 `instructions_prefix_sha256` 是核心为指令文件读取维护的前缀校验字段（旧状态可缺省，首次扫描会补写；非法值按状态损坏处理），插件忽略未知字段。
 
 ## 工具：`wait_instruction`
 
@@ -507,7 +509,8 @@ v0.9.0 原生工具验收（隔离）：在临时 DSH home/profile（复制现�
 
 - `instruction`：返回给 agent 后保存在 `pending` 中，执行完应带 `ack_id` 再调用 `wait_instruction`（新流程传 `timeout_seconds=0`）；未确认前再次领取会返回同一条（若未过期）；若同一次调用既确认了上一条又扫描到下一条 `instruction`，会在返回结果中一并返回下一条，不会丢失。pending 过期后 ack 幂等处理并清除。
 - `wait_user`、`stop`：返回时即标记已消费，不需要 ack；对已消费 ID 的重复确认幂等接受。调用方收到后按约定停止或转为等用户。
-- 指令过期、重复 ID、坏 JSON、坏 UTF-8、半行、文件变短等会被安全处理或跳过，并在项目 `log.md` 记录警告。
+- 指令过期、重复 ID、坏 JSON、坏 UTF-8、半行等会被安全处理或跳过，并在项目 `log.md` 记录警告。
+- 文件变短或在已读位置之前被改写（重写插入新指令、同长度改写）时，`state.json` 的 `instructions_prefix_sha256`（已读前缀的 SHA-256）与当前文件前缀不符，服务端把偏移归零从头重扫并记警告（变短、旧状态缺少校验信息、前缀被改写三种文案）；重扫只静默跳过重扫开始前已在 `seen_ids`/`consumed_ids` 的 ID，本轮新见 ID 重复仍按原规则告警；每次偏移推进、回退、送达都会刷新哈希；状态文件中的哈希字段非法时按状态损坏报错且不修改 state 文件。
 - `reply_to` 的业务含义由调用方核对；服务端只原样带回，不验证它与某条通知匹配。调用方约定“不符即停”时应自行比较并停止。
 - 服务端只读取数据文件，不执行其中的文本，也不会把它当作 shell 命令运行；`wake_command` 只在本地命令行 `instruct` 写入后单独执行。
 
@@ -576,7 +579,7 @@ python -m unittest discover -s tests -v
 node --test dsh-muse-dispatch/tests/dsh_muse_dispatch.test.mjs
 ```
 
-本机已实测的命令与版本：`python` 3.12.4、`py` 3.14.0 和 DSH 自带 Node v24.22.3；安装后请以自己环境的版本为准。Python 核心测试共 **189** 项，可选插件另有 **61** 项 Node 测试；使用模拟 SMTP、模拟会话控制器和临时数据目录，不会真实发送邮件或打扰真实会话。
+本机已实测的命令与版本：`python` 3.12.4、`py` 3.14.0 和 DSH 自带 Node v24.22.3；安装后请以自己环境的版本为准。Python 核心测试共 **198** 项，可选插件另有 **61** 项 Node 测试；使用模拟 SMTP、模拟会话控制器和临时数据目录，不会真实发送邮件或打扰真实会话。
 
 如果系统 PATH 中没有 `node`，可以使用 DSH 安装目录中的 Node，例如：
 
@@ -594,7 +597,8 @@ Python 核心测试覆盖：
 - 0.6.0 的默认等待 20 秒：常量、MCP 工具 schema 默认值与描述、`_validate_wait_arguments` 缺省值、CLI `wait` 默认与帮助、缺省执行路径读取常量，以及 `tools/list` 快照、`doctor` 提醒与协议模板标记同步。
 - 0.7.0 的 `migrate-dsh-plugin`：`package.json` 依赖键/`link:` 路径/`bundles` 迁移与冲突处理，`cordis.patch.yml` 旧覆盖条目改写与 config 原样保留、旧新条目合并去重（两种顺序）、insert 含插件行 id 与 home patch 冲突中止，dry-run 不写文件、`--apply` 备份与原子写入、CRLF/BOM 保留、旧 wake-state 复制与冲突跳过、幂等、CLI 参数与不依赖 `config.json`。
 - 0.8.0 的「回报后停下、唤醒后非阻塞领取」流程：协议模板新文案（含 `timeout_seconds=0`、`notify` 后停下、不续等/不轮询、`ack_id` 确认）、`tools/list` 快照更新、`doctor` 提醒与工具描述同步；`wait_instruction(timeout_seconds=0)` 立即返回指令或 timeout；`ack_id` 确认时扫描到下一条 `instruction` 一并返回、不丢失。
-- 0.9.0 的版本号断言（0.9.0）：核心 MCP 工具 schema/描述、默认等待 20 秒、`doctor` 标记、`tools/list` 快照与协议模板保持兼容（原生工具注册在插件侧由 Node 测试覆盖）。
+- 版本号断言（现为 0.9.1）：核心 MCP 工具 schema/描述、默认等待 20 秒、`doctor` 标记、`tools/list` 快照与协议模板保持兼容（原生工具注册在插件侧由 Node 测试覆盖）。
+- 0.9.1 的指令文件前缀校验：文件被重写插入新指令、同长度改写、旧偏移落在新指令行中间、文件变短时从头重扫并正确送达；pending 期间重写后 ack 返回新指令；重扫不重复送达也不重复告警；旧状态无哈希只重扫一次；前缀未变不重扫；状态中非法哈希按损坏报错且不修改 state 文件。
 
 `dsh-muse-dispatch` 的 61 项 Node 测试覆盖：
 

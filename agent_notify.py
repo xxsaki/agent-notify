@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -28,7 +29,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.9.0"
+__version__ = "0.9.1"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"
@@ -654,6 +655,7 @@ def _now_aware(value: Any = None) -> dt.datetime:
 def _default_state() -> dict[str, Any]:
     return {
         "instructions_offset": 0,
+        "instructions_prefix_sha256": None,
         "consumed_ids": [],
         "seen_ids": [],
         "pending": None,
@@ -770,6 +772,16 @@ def _read_state(path: Path) -> dict[str, Any]:
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
         raise _corrupt_state(path)
     state["instructions_offset"] = offset
+
+    prefix_hash = raw.get("instructions_prefix_sha256")
+    if prefix_hash is not None:
+        if (
+            not isinstance(prefix_hash, str)
+            or len(prefix_hash) != 64
+            or any(ch not in "0123456789abcdef" for ch in prefix_hash)
+        ):
+            raise _corrupt_state(path)
+        state["instructions_prefix_sha256"] = prefix_hash
 
     for name in ("consumed_ids", "seen_ids"):
         value = raw.get(name, [])
@@ -1016,39 +1028,61 @@ def _append_id(ids: list[str], value: str) -> None:
             del ids[: -MAX_TRACKED_IDS]
 
 
+def _prefix_sha256(raw: bytes, length: int) -> str:
+    return hashlib.sha256(raw[:length]).hexdigest()
+
+
+def _rewind_warning(reason: str) -> str:
+    if reason == "shrink":
+        return "指令文件变短，已从头重读（已见/已确认指令不会重复送达）。"
+    if reason == "legacy":
+        return "状态缺少指令前缀校验信息，已从头重新扫描一次以建立校验（已见/已确认指令不会重复送达）。"
+    return "指令文件已被重写（已读位置之前的内容发生变化），已从头重新扫描（已见/已确认指令不会重复送达）。"
+
+
 def _scan_instructions(
     project_dir: Path, state: dict[str, Any], now: dt.datetime
 ) -> tuple[dict[str, Any] | None, list[tuple[str, list[str]]], bool]:
     logs: list[tuple[str, list[str]]] = []
     path = project_dir / "instructions.jsonl"
     try:
-        size = path.stat().st_size
+        raw_file = path.read_bytes()
     except FileNotFoundError:
         return None, logs, False
     except OSError as exc:
         detail = exc.strerror or type(exc).__name__
         raise ToolError(f"无法读取指令文件：{detail}。") from None
 
+    size = len(raw_file)
     offset = state["instructions_offset"]
+    stored_hash = state.get("instructions_prefix_sha256")
     dirty = False
+    rewound = False
+    reason: str | None = None
     if size < offset:
-        state["instructions_offset"] = 0
+        reason = "shrink"
+    elif offset > 0:
+        if stored_hash is None:
+            reason = "legacy"
+        elif _prefix_sha256(raw_file, offset) != stored_hash:
+            reason = "rewrite"
+    if reason is not None:
+        rewound = True
         offset = 0
+        state["instructions_offset"] = 0
+        state["instructions_prefix_sha256"] = None
         dirty = True
-        logs.append(("警告", ["指令文件变短，已从头重读。"]))
+        logs.append(("警告", [_rewind_warning(reason)]))
+    prior_ids = set(state["seen_ids"]) | set(state["consumed_ids"])
+
     if size == offset:
+        new_hash = _prefix_sha256(raw_file, offset)
+        if dirty or state.get("instructions_prefix_sha256") != new_hash:
+            state["instructions_prefix_sha256"] = new_hash
+            dirty = True
         return None, logs, dirty
 
-    try:
-        with path.open("rb") as handle:
-            handle.seek(offset)
-            chunk = handle.read()
-    except FileNotFoundError:
-        return None, logs, dirty
-    except OSError as exc:
-        detail = exc.strerror or type(exc).__name__
-        raise ToolError(f"无法读取指令文件：{detail}。") from None
-
+    chunk = raw_file[offset:]
     last_newline = chunk.rfind(b"\n")
     if last_newline < 0:
         return None, logs, dirty
@@ -1089,7 +1123,8 @@ def _scan_instructions(
 
         ident = instruction["id"]
         if ident in state["seen_ids"] or ident in state["consumed_ids"]:
-            logs.append(("警告", [f"重复指令 id：{ident}，已忽略。"]))
+            if not (rewound and ident in prior_ids):
+                logs.append(("警告", [f"重复指令 id：{ident}，已忽略。"]))
             dirty = True
             continue
         _append_id(state["seen_ids"], ident)
@@ -1100,15 +1135,18 @@ def _scan_instructions(
         if instruction["type"] == "instruction":
             state["pending"] = _pending_from_instruction(instruction)
             state["instructions_offset"] = offset + cursor
+            state["instructions_prefix_sha256"] = _prefix_sha256(raw_file, offset + cursor)
             logs.append(("指令送达", _instruction_log_lines(instruction)))
             return instruction, logs, True
 
         _append_id(state["consumed_ids"], ident)
         state["instructions_offset"] = offset + cursor
+        state["instructions_prefix_sha256"] = _prefix_sha256(raw_file, offset + cursor)
         logs.append(("指令送达", _instruction_log_lines(instruction)))
         return instruction, logs, True
 
     state["instructions_offset"] = offset + len(complete)
+    state["instructions_prefix_sha256"] = _prefix_sha256(raw_file, offset + len(complete))
     return None, logs, True
 
 
