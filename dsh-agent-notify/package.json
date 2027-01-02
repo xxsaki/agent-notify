@@ -1,12 +1,13 @@
 {
   "name": "dsh-agent-notify",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "description": "Wakes an idle, mapped DeepSeek Harness session when an Agent Notify project has unclaimed instructions.",
   "type": "module",
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg",
@@ -14,6 +15,7 @@
   },
   "files": [
     "index.js",
+    "client.js",
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
@@ -22,7 +24,17 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-plugin-manager"
+      ]
     }
+  },
+  "peerDependencies": {
+    "@deepseek-ai/schemastery": "~3.21.0"
   },
   "license": "MIT"
 }

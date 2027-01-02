@@ -5,5 +5,6 @@
       name: 'dsh-agent-notify'
       config:
         enabled: false
+        paused: false
         dataDir: ''
         projects: {}

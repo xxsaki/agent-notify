@@ -4,12 +4,12 @@
 
 Agent Notify 是一个本地 MCP server，也是一套本地协作管理 CLI：当 AI agent 完成任务、卡住、失败或需要人确认时，可以通过邮件把结果主动通知到外部收件人；项目负责人也可以通过本地指令通道给 agent 下达下一步指令，不必等人传话。
 
-当前版本为 **0.4.0**。它提供两个 MCP 工具：
+当前版本为 **0.4.1**。它提供两个 MCP 工具：
 
 - `notify`：发送邮件通知；可选绑定已登记项目，写入项目存档并返回通知编号。
 - `wait_instruction`：等待已登记项目的下一条负责人指令，并用 `ack_id` 确认已执行的指令。
 
-0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件 `dsh-agent-notify`，用于唤醒有空闲会话的已映射项目。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
+0.3.0 新增项目登记表、只读查看命令、可选的本机唤醒命令和 `doctor` 自检；0.3.1 新增交互式配置向导 `setup`；0.4.0 新增可选的 DeepSeek Harness 伴随插件 `dsh-agent-notify`，用于唤醒有空闲会话的已映射项目；0.4.1 为该插件新增设置页（手动映射、数据目录、启用与暂停开关）和唤醒抑制（控制抑制、启动积压、窗口预算、运行时状态文件）。当前版本只实现邮件通道；`notify` 的参数与具体通道解耦，后续增加 ntfy、webhook、企业微信等时不需要改工具参数。
 
 ## 适用场景
 
@@ -305,7 +305,7 @@ python agent_notify.py unregister my-project
 
 ## 可选伴随插件：DeepSeek Harness 会话唤醒
 
-`dsh-agent-notify` 是 v0.4.0 新增的可选 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取。
+`dsh-agent-notify` 是 v0.4.0 新增、v0.4.1 完善的 DeepSeek Harness 插件，用来补上一个冷启动缺口：本地指令已经写给某个项目，但原来负责该项目的 DSH 会话处于空闲，没有人主动调用 `wait_instruction`。插件发现这个项目有未领取指令时，会提醒已映射的空闲会话去领取；同时用暂停开关、控制抑制、启动积压与窗口预算避免打扰。
 
 它是 DSH 的伴随插件，不是新的 MCP server，也不替代上一节的核心 MCP server。只使用其他 MCP 客户端，或者不需要自动唤醒时，可以完全不安装它。插件默认关闭。
 
@@ -313,7 +313,7 @@ python agent_notify.py unregister my-project
 
 - DeepSeek Harness 0.4.x；本机实际验收使用的是 **0.4.0-rc.2**。它依赖 DSH 的插件包和 `sessionController` 接口，其他 DSH 版本或其他 MCP 客户端不保证可用。
 - 已在核心 Agent Notify 中登记项目，并有一个可以接收消息的现有 DSH 会话。插件不会创建会话。
-- 本插件只用 Node 内置模块，不需要第三方 npm 依赖。
+- 运行时只用 Node 内置模块和 DSH 自带的 `@deepseek-ai/schemastery`（由 DSH 宿主提供，无需另行安装第三方依赖）。
 
 ### 1. 安装插件
 
@@ -321,35 +321,30 @@ python agent_notify.py unregister my-project
 2. 打开 DeepSeek Harness 的“插件”页面，点击“添加插件”，选择本地目录 `agent-notify\dsh-agent-notify` 并完成安装。不同 DSH 版本的界面入口可能略有差异，也可以使用该版本 DSH 提供的本地插件安装方式。
 3. 已安装列表里应出现“Agent Notify 会话唤醒”（包名 `dsh-agent-notify`）。它默认不启用。
 
-### 2. 配置项目与会话映射
+### 2. 在插件设置页配置（v0.4.1）
 
-先在核心 Agent Notify 中登记项目，并准备一个现有 DSH 会话。DSH 会话的“更多操作”菜单里有“复制 Session ID”，把形如 `session-xxxxxxxx-...` 的 ID 复制出来。
+在“插件”页面打开“Agent Notify 会话唤醒”，在它的设置页点“配置”，即可完成全部配置，不需要手改 `cordis.patch.yml`：
 
-在当前 DSH profile 的 `cordis.patch.yml`（Windows 默认位于 `%USERPROFILE%\.dsh\profiles\<profile>\cordis.patch.yml`）中，把这个条目合并进现有配置；只写自己的 profile，不要重复添加已有的 `agent-notify-wake` 条目：
-
-```yaml
-- insert:
-    - id: agent-notify-wake
-      name: 'dsh-agent-notify'
-      config:
-        enabled: true
-        dataDir: 'C:\Users\你\agent-notify-data'
-        projects:
-          'my-project': { sessionId: 'session-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' }
-```
-
-- `dataDir` 必须是绝对路径，填写核心 Agent Notify 的数据目录（即 `AGENT_NOTIFY_DATA_DIR`，或配置中的 `data_dir`，或默认的 `~/agent-notify-data`）；**不是** `config.json` 所在目录。
-- `projects` 的键是小写项目名，必须已在核心中登记；值是该项目的现有 DSH 会话 ID。可以映射多个项目，各自独立判断。
-- `enabled` 为 `false` 时不轮询。没有可用映射或映射冲突时，插件不会唤醒，并会记录可见的警告日志。
-- 保存配置后，在 DSH 插件页停用再启用“Agent Notify 会话唤醒”，或重新加载 DSH。确认核心 MCP 连接器仍可用，因为真正领取指令的还是核心的 `wait_instruction`。
+- **启用开关**：默认关闭；关闭时不读取数据目录、不轮询，也不执行任何唤醒。启用前须先设置合法的数据目录。
+- **暂停开关**：独立于启用开关。暂停时插件不轮询、不唤醒、不计次、不写状态文件；从暂停恢复（暂停开→关）会清除运行时唤醒状态（控制抑制、启动积压与窗口预算），这是人工恢复出口。关闭启用开关不影响暂停状态。
+- **数据目录**：核心 Agent Notify 数据目录的绝对路径（`AGENT_NOTIFY_DATA_DIR`、配置里的 `data_dir`，或默认的 `~/agent-notify-data`）；**不是** `config.json` 所在目录。页面只读取 `<dataDir>/projects.json` 里的已登记项目名称。
+- **项目 ↔ 会话映射**：项目名可从“已登记项目”清单点击填入，也可手动输入（小写字母、数字、下划线或连字符，1–64 位，首尾为字母或数字；未登记的名字会提示但不阻止保存，稍后登记即可生效）；会话可从当前 DSH 会话列表选择（显示标题与 Session ID），也可手动粘贴 Session ID（非空、不超过 512 个字符、不含控制字符）。一个会话只能映射一个项目，保存时会拦截与其他项目重复的会话；同一项目名重复添加也会被拦截，已有条目用“编辑”修改；删除需要确认。
+- **保存即热生效**：开关、数据目录与映射的修改直接应用到运行中的插件，无需禁用再启用或重新加载 DSH；保存被拒绝（如版本冲突）时页面会提示。
+- 设置由 DSH 写入当前 profile 的 Cordis patch，写入的是 `- id: agent-notify-wake` 的覆盖条目（`name: 'dsh-agent-notify'`）。手写的同名 `- insert:` 条目会与插件包自带的默认条目重复，设置页能显示但保存会被 DSH 拒绝（`settings/rejected ... is overridden by a home patch or command-line overlay`）；把它改成覆盖条目即可。也可以继续手写覆盖条目（`enabled`、`paused`、`dataDir`、`projects`），但推荐使用设置页。
+- `projects` 的键是小写项目名，且必须已在核心登记；值是现有 DSH 会话 id。多个项目独立检查。没有可用映射或映射冲突时不会唤醒任何人，并记录可见警告。
+- 核心 MCP 连接器仍须保持可用，真正的领取由 `wait_instruction` 完成。
 
 ### 3. 行为与边界
 
-- 插件每 5 秒检查一次映射项目的 `<dataDir>/<project>/state.json` 与 `instructions.jsonl`。它只读这两个文件，不读取 `config.json`、密码或邮件内容。
-- 以核心状态为准：`seen_ids`、`consumed_ids`、`pending` 中已有的指令视为已领取；已过期和非法指令行忽略。真正的领取与确认仍由核心 `wait_instruction` 完成，插件不改写状态或指令文件。
-- 只有会话状态为 `idle` 时才提交唤醒；忙碌或暂停的会话跳过本次检查，不计尝试次数。
-- 同一批未领取指令最多尝试 2 次，第一次与第二次至少间隔 120 秒；每次尝试后至少冷却 30 秒（包括第一次），连续尝试的最短间隔因此为 120 秒。尝试包括会话解析失败、会话不可用和 `steer` 未接受等情况。
-- 唤醒消息只含项目名、领取提示和 `wait_instruction` 参数提示，不包含指令正文；`source.kind` 为 `user`。
+- 每 5 秒检查一次；只读取映射项目的 `<dataDir>/<project>/state.json` 与 `instructions.jsonl`，以及自己的运行时状态文件 `<dataDir>/.dsh-agent-notify/wake-state.json`，不读取 `config.json`、密码或邮件内容。
+- 以核心状态为准：`seen_ids`、`consumed_ids` 或 `pending` 中已有的指令视为已领取；过期、非法的指令行忽略。真正的领取与确认仍由核心 `wait_instruction` 完成，插件不改写状态、指令文件或登记表。
+- 只有 `type` 为 `instruction` 的未领取、未过期指令才是唤醒候选；`stop` 与 `wait_user` 本身从不触发唤醒。
+- **控制抑制**：一条 `stop` 或 `wait_user` 被核心领取（其 id 出现在 `consumed_ids` 中）后，插件记录该控制；在它之后出现新的普通指令（`instruction`，行号更大，无论该指令是否已领取或过期）之前，不唤醒、不提示、不计预算。抑制记录持久化在运行时状态文件里，跨插件重启/重载有效。
+- **启动积压**：插件启动或重载后首次成功评估某个项目时，若已存在未领取的普通指令且运行时状态里没有该项目的积压记录，就把这些指令记为启动积压。此时最多向空闲会话提交一次启动提示（告知先询问用户并等待确认，不要调用 `wait_instruction` 或直接执行）；提示计入窗口预算与重试节奏，成功一次后不再唤醒或提示，直到积压中的指令全部被领取；此后新到的普通指令恢复正常唤醒。积压判定只在首次成功评估时做一次，结果持久化。
+- **窗口预算**：每个项目在任意 10 分钟滑动窗口内最多 3 次唤醒或启动提示尝试（包括失败；忙碌会话不计次也不占预算）。预算时间戳持久化，跨插件重启/重载有效。同一批未领取指令仍保留进程内的 2 次尝试上限：首次后至少冷却 30 秒，第二次还须距首次至少 120 秒；无法解析会话、会话不可用或 `steer` 被拒绝都算一次尝试。
+- 只唤醒状态为 `idle` 的映射会话；忙碌或暂停的会话跳过本次检查，不计尝试次数。
+- 运行时状态文件 `<dataDir>/.dsh-agent-notify/wake-state.json` 采用同目录临时文件 + fsync + rename 原子写入。文件缺失视为空状态；文件损坏或不可读时插件保守失败：暂停全部自动唤醒、不覆盖该文件、限频（60 秒）记录警告，修复或删除该文件后自动恢复。暂停时完全不读写该文件（恢复时的清除除外）。
+- 唤醒消息只包含项目名和 `wait_instruction` 调用提示，不包含指令正文；`source.kind` 为 `user`。普通唤醒文案为 `[Agent Notify] <project> 有新指令，请用 wait_instruction 领取执行。`；启动积压提示文案为 `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。`
 - 插件不会发邮件或调用 `notify`，不会读取邮件配置，不会创建会话，也不会自动确认指令。禁用或卸载它只停止唤醒，不影响核心 MCP 工具与待处理指令。
 - 它不是通用的后台调度器，只在运行中的 DSH 内工作，也不适用于其他 MCP 客户端。
 
@@ -357,7 +352,9 @@ python agent_notify.py unregister my-project
 
 v0.4.0 在 Windows、时区 +09:00 使用 DSH **0.4.0-rc.2** 做了隔离实测：临时数据目录、临时登记项目 `wake_v04_test`、临时测试 MCP 连接器和单独创建的测试会话。指令 `instr-20270102-025132-263cd5` 写入后，自动唤醒在会话空闲时成功注入；测试会话通过临时 MCP 连接调用 `wait_instruction` 领取并确认该指令。实测没有使用真实邮件配置、没有发送邮件。验收后临时映射、测试连接、测试会话和临时数据已清理，插件保持默认关闭。
 
-要停用插件，在 DSH 插件页关闭它的开关即可；要移除，选卸载/删除插件并确认 profile 中不再有 `agent-notify-wake` 配置。删除插件不会删除核心项目数据。
+v0.4.1 在同样的 Windows、时区 +09:00、DSH **0.4.0-rc.2** 环境实测：设置页可完成数据目录、启用/暂停开关与项目↔会话映射的增改删，冲突与非法输入被拦截，保存即热生效；暂停时完全不轮询、不唤醒、不写状态文件，恢复后清除控制抑制、启动积压与窗口预算；已领取的 `stop`/`wait_user` 抑制后续唤醒，新 `instruction` 解除；启动积压只提示一次；每项目 10 分钟滑动窗口最多 3 次唤醒尝试；`wake-state.json` 损坏时不唤醒、不覆盖，修复后自动恢复。以上均在临时探针数据目录与测试会话中验证，未动真实映射、未读 `config.json`、未发邮件，探针资产已清理。Node 测试 37 项、Python 测试 165 项通过。
+
+要停用插件，在 DSH 插件页关闭它的开关或打开暂停开关即可；要移除，选卸载/删除插件并确认 profile 中不再有 `agent-notify-wake` 配置。删除插件不会删除核心项目数据。
 
 ## 工具：`notify`
 

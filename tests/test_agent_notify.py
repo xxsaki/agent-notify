@@ -1,4 +1,4 @@
-"""Agent Notify v0.4.0 的单元测试、CLI 与协议集成测试。
+"""Agent Notify v0.4.1 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -102,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.4.0")
+        self.assertEqual(an.__version__, "0.4.1")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -983,7 +983,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.4.0"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.4.1"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1244,7 +1244,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.4.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.4.1")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -3391,7 +3391,7 @@ class V03DoctorCoverageTests(TemporaryProjectMixin):
             )
         self.assertEqual(code, 1, report)
         self.assertIn("[失败] Python 版本", report)
-        for marker in ("240", "600", "660000", "notify", "wait_instruction", "0.4.0"):
+        for marker in ("240", "600", "660000", "notify", "wait_instruction", "0.4.1"):
             self.assertIn(marker, report)
 
     def test_doctor_no_network_and_failed_config_skip_smtp_without_probe(self) -> None:

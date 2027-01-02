@@ -4,12 +4,12 @@
 
 Agent Notify is a local MCP server with a small local collaboration CLI. When an AI agent finishes a task, gets blocked, fails, or needs a decision, it can notify a recipient by email. A supervisor can also write a local instruction for an agent project, and the agent can wait for and acknowledge it.
 
-Current version: **0.4.0**. It exposes two MCP tools:
+Current version: **0.4.1**. It exposes two MCP tools:
 
 - `notify` — send an email notification; optionally attach it to a registered project, archive it, and get a notification ID back.
 - `wait_instruction` — wait for the next instruction of a registered project and acknowledge delivered instructions.
 
-Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 added the interactive `setup` configuration wizard; version 0.4.0 adds the optional DeepSeek Harness companion plugin `dsh-agent-notify`, which wakes a mapped idle session when its project has an unclaimed instruction. The current version sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
+Version 0.3.0 added the project registry, read-only inspection, the optional local wake command, and `doctor`; version 0.3.1 added the interactive `setup` configuration wizard; version 0.4.0 added the optional DeepSeek Harness companion plugin `dsh-agent-notify`, which wakes a mapped idle session when its project has an unclaimed instruction; version 0.4.1 adds a settings page for the plugin (manual mappings, data directory, enable and pause switches) and wake suppression (control suppression, startup backlog, window budget, and a runtime state file). The current version sends mail only through the email channel. The `notify` parameters stay channel-agnostic so ntfy, webhooks, or other channels can be added later without changing them.
 
 ## Use cases
 
@@ -284,7 +284,7 @@ If the server already exists from the UI, add only `toolCallTimeoutMs` to its `c
 
 ## Optional companion plugin: wake an idle DSH session
 
-`dsh-agent-notify` is an optional DeepSeek Harness plugin added in v0.4.0. It covers one cold-start gap: an instruction has been written to a project, but the DSH session that owns the project is idle and nobody calls `wait_instruction`. When the plugin sees an unclaimed instruction for a mapped project, it asks the mapped idle session to claim it.
+`dsh-agent-notify` is an optional DeepSeek Harness plugin added in v0.4.0 and completed in v0.4.1. It covers one cold-start gap: an instruction has been written to a project, but the DSH session that owns the project is idle and nobody calls `wait_instruction`. When the plugin sees an unclaimed instruction for a mapped project, it asks the mapped idle session to claim it; a pause switch, control suppression, startup backlog, and a window budget keep it from becoming a nuisance.
 
 This is a DSH companion plugin, not another MCP server, and it does not replace the core server described above. Users of other MCP clients, or anyone who does not need automatic waking, can skip it entirely. It is disabled by default.
 
@@ -292,7 +292,7 @@ Requirements:
 
 - DeepSeek Harness 0.4.x; this host's acceptance run used **0.4.0-rc.2**. It depends on the DSH plugin bundle format and the `sessionController` service, so other DSH versions and other MCP clients are not guaranteed to work.
 - A project registered with core Agent Notify and an existing DSH session that can receive a message. The plugin never creates a session.
-- Node built-ins only; there are no third-party npm dependencies.
+- At runtime it uses only Node built-ins and the DSH-provided `@deepseek-ai/schemastery` (supplied by the DSH host; no third-party npm dependencies to install).
 
 ### 1. Install the plugin
 
@@ -300,35 +300,30 @@ Requirements:
 2. Open DeepSeek Harness → Plugins → Add plugin, choose the local directory `agent-notify\dsh-agent-notify`, and finish installation. The exact local-install entry may differ between DSH versions; the version's own local-plugin installation method is also fine.
 3. The installed list should show “Agent Notify 会话唤醒” (package `dsh-agent-notify`). It starts disabled.
 
-### 2. Map projects to sessions
+### 2. Configure on the plugin settings page (v0.4.1)
 
-Register the project in core Agent Notify and prepare an existing DSH session. The session's More actions menu has **Copy Session ID**; copy the `session-xxxxxxxx-...` value.
+Open “Agent Notify 会话唤醒” on the Plugins page and click **Configure** on its settings page to finish all configuration without editing `cordis.patch.yml` by hand:
 
-Merge this entry into the current DSH profile's `cordis.patch.yml` (on Windows normally `%USERPROFILE%\.dsh\profiles\<profile>\cordis.patch.yml`). Write only your own profile and do not add a duplicate `agent-notify-wake` entry:
-
-```yaml
-- insert:
-    - id: agent-notify-wake
-      name: 'dsh-agent-notify'
-      config:
-        enabled: true
-        dataDir: 'C:\Users\you\agent-notify-data'
-        projects:
-          'my-project': { sessionId: 'session-xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx' }
-```
-
-- `dataDir` must be an absolute path to the **core** Agent Notify data directory (`AGENT_NOTIFY_DATA_DIR`, the config's `data_dir`, or the default `~/agent-notify-data`), **not** the directory containing `config.json`.
-- Keys in `projects` are lowercase project names that are registered in core; values are existing DSH session IDs. Multiple projects are evaluated independently.
-- With `enabled: false` there is no polling. With no usable mapping, or with conflicting mappings, the plugin does not wake anyone and logs a visible warning.
-- After saving, disable and re-enable “Agent Notify 会话唤醒” in DSH, or reload DSH. Keep the core MCP connector working: the actual claim still comes from `wait_instruction`.
+- **Enable switch**: off by default; when off the plugin does not read the data directory, does not poll, and performs no wakes. A valid data directory is required before enabling.
+- **Pause switch**: independent of the enable switch. While paused the plugin does not poll, wake, count attempts, or write its state file; resuming from pause (pause on → off) clears the runtime wake state (control suppression, startup backlog, and window budget) as the manual recovery path. Turning the enable switch off does not change the pause state.
+- **Data directory**: absolute path to the **core** Agent Notify data directory (`AGENT_NOTIFY_DATA_DIR`, the config's `data_dir`, or the default `~/agent-notify-data`), **not** the directory containing `config.json`. The page only reads registered project names from `<dataDir>/projects.json`.
+- **Project ↔ session mappings**: a project name can be picked from the Registered projects list or typed by hand (lowercase letters, digits, underscore, or hyphen, 1–64 characters, starting and ending with a letter or digit; an unregistered name shows a hint but does not block saving and takes effect once registered). A session can be chosen from the current DSH session list (showing title and Session ID) or pasted as a Session ID (non-empty, at most 512 characters, no control characters). One session can map to only one project: saving rejects a session already used by another project; adding the same project name again is rejected too, edit existing entries with Edit, and deleting asks for confirmation.
+- **Saving applies immediately**: changes to the switches, data directory, and mappings are applied to the running plugin without disabling/re-enabling it or reloading DSH; a rejected save (such as a revision conflict) is shown on the page.
+- DSH stores the settings in the current profile's Cordis patch as an override entry `- id: agent-notify-wake` (`name: 'dsh-agent-notify'`). A hand-written `- insert:` entry with the same id duplicates the default row shipped by the plugin bundle: the settings page can display it, but saving is refused by DSH (`settings/rejected ... is overridden by a home patch or command-line overlay`); change it to an override entry. Hand-written override entries (`enabled`, `paused`, `dataDir`, `projects`) still work, but the settings page is recommended.
+- Keys in `projects` are lowercase project names that must be registered in core; values are existing DSH session IDs. Multiple projects are evaluated independently. With no usable mapping or with conflicting mappings the plugin wakes nobody and logs a visible warning.
+- Keep the core MCP connector working: the actual claim still comes from `wait_instruction`.
 
 ### 3. Behavior and boundaries
 
-- Every 5 seconds the plugin reads only `<dataDir>/<project>/state.json` and `instructions.jsonl`. It does not read `config.json`, passwords, or mail content.
-- Core state decides what is claimed: IDs in `seen_ids`, `consumed_ids`, or `pending` are treated as claimed; expired and invalid instruction lines are ignored. The plugin never claims, acknowledges, or rewrites instructions or state.
-- It only submits a wake when the session's status is `idle`. Busy or paused sessions are skipped and do not consume an attempt.
-- The same batch of unclaimed instructions gets at most two attempts, with at least 120 seconds between the first and second. There is at least a 30-second cooldown after each attempt, including the first, so the shortest gap between attempts is 120 seconds. Attempts include resolve failures, unavailable sessions, and a rejected `steer`.
-- The wake message contains only the project name and a pointer to `wait_instruction` with its parameters; it never contains the instruction body. Its `source.kind` is `user`.
+- Every 5 seconds the plugin reads the mapped projects' `<dataDir>/<project>/state.json` and `instructions.jsonl`, plus its own runtime state file `<dataDir>/.dsh-agent-notify/wake-state.json`; it does not read `config.json`, passwords, or mail content.
+- Core state decides what is claimed: IDs in `seen_ids`, `consumed_ids`, or `pending` are treated as claimed; expired and invalid instruction lines are ignored. The plugin never claims, acknowledges, or rewrites instructions, state, or the registry.
+- Only unclaimed, unexpired instructions with `type` `instruction` are wake candidates; `stop` and `wait_user` never trigger wakes themselves.
+- **Control suppression**: once a `stop` or `wait_user` is claimed by core (its id appears in `consumed_ids`), the plugin records that control and does not wake, hint, or charge the budget until a later normal instruction (`instruction` with a larger line number, whether claimed or expired) appears. The suppression record is persisted in the runtime state file across plugin restarts/reloads.
+- **Startup backlog**: on the first successful evaluation of a project after the plugin starts or reloads, if unclaimed normal instructions already exist and the runtime state has no backlog record for that project, those instructions are recorded as startup backlog. The plugin then submits at most one startup hint to an idle session (telling it to ask the user and wait for confirmation first, without calling `wait_instruction` or executing directly); the hint counts toward the window budget and retry pacing, and after one successful hint no further wake or hint happens until every backlog instruction has been claimed; normal instructions arriving later wake normally. The backlog decision is made once on that first successful evaluation and persisted.
+- **Window budget**: each project gets at most 3 wake or startup-hint attempts in any sliding 10-minute window (including failures; busy sessions are neither counted nor charged). Budget timestamps are persisted across plugin restarts/reloads. The same batch of unclaimed instructions still has the in-process cap of 2 attempts: at least a 30-second cooldown after the first, and the second must be at least 120 seconds after the first; resolve failures, unavailable sessions, and a rejected `steer` all count as attempts.
+- Only sessions whose status is `idle` are woken; busy or paused sessions are skipped and do not consume an attempt.
+- The runtime state file `<dataDir>/.dsh-agent-notify/wake-state.json` is written atomically (temporary file in the same directory + fsync + rename). A missing file means empty state; a corrupt or unreadable file makes the plugin fail closed: it pauses all automatic waking, does not overwrite the file, and logs a rate-limited warning (at most once per 60 seconds) until the file is repaired or deleted. While paused the plugin neither reads nor writes this file (except clearing it on resume).
+- The wake message contains only the project name and a pointer to `wait_instruction`, never the instruction body; `source.kind` is `user`. The normal wake text is `[Agent Notify] <project> 有新指令，请用 wait_instruction 领取执行。`; the startup backlog hint text is `[Agent Notify] <project> 启动时检测到 <n> 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。`
 - The plugin sends no email and does not call `notify`, read mail settings, create sessions, or acknowledge instructions. Disabling or removing it only stops waking; core MCP tools and pending instructions remain.
 - It is not a general-purpose background scheduler. It runs inside DSH and does not serve other MCP clients.
 
@@ -336,7 +331,9 @@ Merge this entry into the current DSH profile's `cordis.patch.yml` (on Windows n
 
 The v0.4.0 acceptance run on Windows (+09:00) used DSH **0.4.0-rc.2** with an isolated temporary data directory, temporary registered project `wake_v04_test`, temporary test MCP connector, and a separate test session. After instruction `instr-20270102-025132-263cd5` was written, automatic wake was injected once the session was idle; the test session claimed and acknowledged it through the temporary MCP connector with `wait_instruction`. No real mail configuration was used and no mail was sent. Temporary mappings, test connector, test session, and temporary data were removed afterward; the plugin remains disabled by default.
 
-To stop waking, turn the plugin off in DSH. To remove it, uninstall/delete the plugin and confirm the profile no longer contains `agent-notify-wake`. Removing the plugin does not delete core project data.
+The v0.4.1 acceptance run used the same Windows, +09:00, and DSH **0.4.0-rc.2** environment: the settings page added, edited, and deleted the data directory, enable/pause switches, and project↔session mappings, rejected conflicts and invalid input, and applied saves immediately; while paused the plugin did not poll, wake, or write its state file, and resuming cleared control suppression, startup backlog, and the window budget; a claimed `stop`/`wait_user` suppressed later wakes and a new `instruction` lifted the suppression; startup backlog produced a single hint; each project got at most 3 wake attempts per sliding 10-minute window; a corrupt `wake-state.json` caused no wakes and was not overwritten, and waking recovered after repair. All of this was verified with temporary probe data directories and test sessions; real mappings were untouched, `config.json` was not read, no mail was sent, and probe assets were cleaned up. 37 Node tests and 165 Python tests passed.
+
+To stop waking, turn the plugin off in DSH or turn on the pause switch. To remove it, uninstall/delete the plugin and confirm the profile no longer contains `agent-notify-wake`. Removing the plugin does not delete core project data.
 
 ## Tool: `notify`
 

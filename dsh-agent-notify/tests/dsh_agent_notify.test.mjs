@@ -1,24 +1,76 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { registerHooks } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-import {
-  buildWakeMessage,
-  collectUnclaimed,
-  COOL_DOWN_MS,
-  MAX_WAKE_ATTEMPTS,
-  normalizeConfig,
-  readClaimState,
-  RETRY_DELAY_MS,
-  WakeMonitor,
-  apply,
-} from '../index.js';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PACKAGE_DIR = path.resolve(HERE, '..');
+
+// The plugin's settings schema is provided by DSH at runtime
+// (@deepseek-ai/schemastery). When the tests run outside a DSH installation,
+// resolve that package from the local DSH install so index.js can be imported.
+function locateSchemastery() {
+  const candidates = [];
+  if (process.env.DSH_INSTALL_DIR) {
+    candidates.push(path.resolve(process.env.DSH_INSTALL_DIR, '..', 'schemastery', 'lib', 'index.mjs'));
+  }
+  if (process.versions.electron) {
+    candidates.push(path.resolve(
+      path.dirname(process.execPath),
+      'resources', 'app.asar', 'dsh', 'node_modules', '@deepseek-ai', 'schemastery', 'lib', 'index.mjs',
+    ));
+  }
+  candidates.push(path.resolve(path.dirname(process.execPath), 'node_modules', '@deepseek-ai', 'schemastery', 'lib', 'index.mjs'));
+  return candidates.find((candidate) => fs.existsSync(candidate));
+}
+
+const SCHEMASTERY_URL = (() => {
+  const located = locateSchemastery();
+  return located ? pathToFileURL(located).href : null;
+})();
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === '@deepseek-ai/schemastery') {
+      try {
+        return nextResolve(specifier, context);
+      } catch (error) {
+        if (SCHEMASTERY_URL) return { url: SCHEMASTERY_URL, shortCircuit: true };
+        throw error;
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const {
+  buildBacklogHintMessage,
+  buildWakeMessage,
+  collectUnclaimed,
+  COOL_DOWN_MS,
+  Config,
+  emptyWakeState,
+  MAX_WAKES_PER_WINDOW,
+  MAX_WAKE_ATTEMPTS,
+  normalizeConfig,
+  readClaimState,
+  readRegisteredProjects,
+  readWakeState,
+  RETRY_DELAY_MS,
+  scanProject,
+  validateConfig,
+  WAKE_STATE_DIR,
+  WAKE_STATE_FILE,
+  WAKE_WINDOW_MS,
+  wakeStatePath,
+  WakeMonitor,
+  writeWakeState,
+  apply,
+} = await import('../index.js');
+
 const NOW = Date.parse('2027-01-02T03:00:00+09:00');
 const HOUR = 60 * 60 * 1000;
 
@@ -196,9 +248,7 @@ test('collectUnclaimed includes only unexpired, unclaimed, valid instructions', 
     ids: [
       'i-normal',
       'i-reply',
-      'i-stop',
       'i-unexpired-default',
-      'i-wait_user',
     ],
   });
 });
@@ -295,17 +345,15 @@ test('a wake message has an id, uses the project name only, and never contains i
   assert.equal(Object.isFrozen(message.content), true);
   assert.equal(Object.isFrozen(message.content[0]), true);
   const text = message.content[0].text;
-  assert.ok(text.includes('demo'));
-  assert.ok(text.includes('wait_instruction'));
-  assert.ok(text.includes('timeout_seconds'));
-  assert.ok(text.includes('ack_id'));
+  assert.equal(text, '[Agent Notify] demo 有新指令，请用 wait_instruction 领取执行。');
+  assert.equal(text.includes('timeout_seconds'), false);
+  assert.equal(text.includes('ack_id'), false);
   assert.notEqual(buildWakeMessage('demo').id, message.id);
 });
 
 test('WakeMonitor wakes an idle mapped session, cools down, retries once, then stops', async (t) => {
   const { dataDir, projectDir } = makeTemp(t);
   const dir = projectDir();
-  writeInstruction(dir, instruction({ id: 'i1', text: 'TOP SECRET INSTRUCTION BODY' }));
   const status = { value: 'idle' };
   const { agent, steered } = fakeAgent(status);
   const controller = fakeController(() => ({ agent }));
@@ -319,6 +367,8 @@ test('WakeMonitor wakes an idle mapped session, cools down, retries once, then s
     log: (_level, message) => logs.push(message),
   });
 
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'none');
+  writeInstruction(dir, instruction({ id: 'i1', text: 'TOP SECRET INSTRUCTION BODY' }));
   assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
   assert.deepEqual(controller.calls, ['session-a']);
   assert.equal(steered.length, 1);
@@ -370,10 +420,14 @@ test('WakeMonitor leaves busy sessions alone without consuming attempts or coold
   assert.equal(monitor.states.get('demo').attempts, 0);
 
   status.value = 'idle';
-  assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'hint');
   assert.equal(steered.length, 1);
   assert.equal(monitor.states.get('demo').attempts, 1);
   assert.equal(logs.filter((line) => line.includes('running')).length, 1);
+  assert.equal(
+    steered[0].content[0].text,
+    '[Agent Notify] demo 启动时检测到 1 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。',
+  );
 });
 
 test('WakeMonitor counts resolve failures, retries once after the delay, and never logs the error text', async (t) => {
@@ -427,7 +481,7 @@ test('WakeMonitor does not log a thrown resolve error and can succeed on its one
 
   assert.equal(await monitor.evaluate(monitor.projects[0]), 'failed');
   clock = NOW + RETRY_DELAY_MS;
-  assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'hint');
   assert.equal(steered.length, 1);
   assert.equal(monitor.states.get('demo').attempts, 2);
   assert.equal(logs.some((line) => line.includes('sensitive thrown token')), false);
@@ -436,7 +490,6 @@ test('WakeMonitor does not log a thrown resolve error and can succeed on its one
 test('WakeMonitor resets attempts and cooldown when the unclaimed instruction set changes', async (t) => {
   const { dataDir, projectDir } = makeTemp(t);
   const dir = projectDir();
-  writeInstruction(dir, instruction({ id: 'i1' }));
   const status = { value: 'idle' };
   const { agent, steered } = fakeAgent(status);
   const controller = fakeController(() => ({ agent }));
@@ -450,6 +503,8 @@ test('WakeMonitor resets attempts and cooldown when the unclaimed instruction se
     log: (_level, message) => logs.push(message),
   });
 
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'none');
+  writeInstruction(dir, instruction({ id: 'i1' }));
   assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
   assert.equal(monitor.states.get('demo').attempts, 1);
   clock = NOW + 2 * RETRY_DELAY_MS;
@@ -458,7 +513,7 @@ test('WakeMonitor resets attempts and cooldown when the unclaimed instruction se
   assert.equal(await monitor.evaluate(monitor.projects[0]), 'limit');
 
   writeInstruction(dir, instruction({ id: 'i2' }));
-  clock += 1;
+  clock = NOW + WAKE_WINDOW_MS + 1;
   assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
   assert.equal(steered.length, 3);
   assert.equal(monitor.states.get('demo').attempts, 1);
@@ -467,7 +522,6 @@ test('WakeMonitor resets attempts and cooldown when the unclaimed instruction se
 test('WakeMonitor clears the active batch once the instruction is claimed', async (t) => {
   const { dataDir, projectDir } = makeTemp(t);
   const dir = projectDir();
-  writeInstruction(dir, instruction({ id: 'i1' }));
   const status = { value: 'idle' };
   const { agent, steered } = fakeAgent(status);
   const controller = fakeController(() => ({ agent }));
@@ -479,6 +533,8 @@ test('WakeMonitor clears the active batch once the instruction is claimed', asyn
     now: () => clock,
   });
 
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'none');
+  writeInstruction(dir, instruction({ id: 'i1' }));
   assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
   writeState(dir, { seen_ids: ['i1'], consumed_ids: [], pending: null, rate_limits: {} });
   clock += 1;
@@ -585,22 +641,28 @@ test('apply registers one effect only for a valid active configuration and clean
   assert.equal(logs.some((line) => line.includes('not found')), false);
 });
 
-test('package manifest exports localized metadata, the icon, the patch, and no dependencies', () => {
+test('package manifest exports localized metadata, the icon, the patch, and the client entry', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package.json'), 'utf8'));
   assert.equal(pkg.name, 'dsh-agent-notify');
-  assert.equal(pkg.version, '0.4.0');
+  assert.equal(pkg.version, '0.4.1');
   assert.equal(pkg.private, true);
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.exports['.'], './index.js');
+  assert.equal(pkg.exports['./client'], './client.js');
   assert.equal(pkg.exports['./locale/*.json'], './locale/*.json');
   assert.equal(pkg.exports['./icon'], './icon.svg');
   assert.equal(pkg.exports['./package.json'], './package.json');
   assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml');
+  assert.deepEqual(pkg.dsh.client, {
+    platform: 'web',
+    immediately: true,
+    inject: ['@deepseek-ai/dsh-client-ui-plugin-manager'],
+  });
   assert.equal(pkg.dependencies, undefined);
   assert.equal(pkg.optionalDependencies, undefined);
-  assert.equal(pkg.peerDependencies, undefined);
+  assert.deepEqual(pkg.peerDependencies, { '@deepseek-ai/schemastery': '~3.21.0' });
   assert.equal(pkg.scripts, undefined);
-  for (const file of ['index.js', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md']) {
+  for (const file of ['index.js', 'client.js', 'cordis.patch.yml', 'locale/*.json', 'icon.svg', 'README.md']) {
     assert.ok(pkg.files.includes(file), `files must include ${file}`);
   }
   for (const locale of ['en', 'zh']) {
@@ -617,6 +679,699 @@ test('package manifest exports localized metadata, the icon, the patch, and no d
   assert.ok(patch.includes('id: agent-notify-wake'));
   assert.ok(patch.includes("name: 'dsh-agent-notify'"));
   assert.ok(patch.includes('enabled: false'));
+  assert.ok(patch.includes('paused: false'));
   const source = fs.readFileSync(path.join(PACKAGE_DIR, 'index.js'), 'utf8');
   assert.equal(source.includes('config.json'), false);
+  assert.ok(source.includes('loader/volatile-update'));
+  const client = fs.readFileSync(path.join(PACKAGE_DIR, 'client.js'), 'utf8');
+  assert.equal(client.includes('config.json'), false);
+  assert.ok(client.includes("id: 'dsh-agent-notify'"));
+  assert.ok(client.includes("key: 'dsh-agent-notify#agent-notify-wake'"));
+  assert.ok(client.includes("ROW_ID = 'agent-notify-wake'"));
+  assert.ok(client.includes("ROUTE = '/agent-notify/projects'"));
+  assert.equal(client.includes('探针'), false);
+});
+
+test('validateConfig is strict about the whole configuration', () => {
+  assert.equal(validateConfig(undefined).ok, false);
+  assert.equal(validateConfig(null).ok, false);
+  assert.deepEqual(validateConfig({ enabled: false }), { ok: true, active: false, paused: false, dataDir: '', projects: [] });
+  assert.deepEqual(validateConfig({ enabled: false, paused: true }), { ok: true, active: false, paused: true, dataDir: '', projects: [] });
+  for (const raw of [
+    { enabled: 'true' },
+    { enabled: false, paused: 'true' },
+    { enabled: true, paused: 1 },
+    { enabled: true },
+    { enabled: true, dataDir: 'relative/dir' },
+    { enabled: true, dataDir: 42 },
+    { enabled: true, dataDir: 'C:/temp', projects: [] },
+    { enabled: true, dataDir: 'C:/temp', projects: { 'Bad Name': { sessionId: 'session-1' } } },
+    { enabled: true, dataDir: 'C:/temp', projects: { demo: {} } },
+    { enabled: true, dataDir: 'C:/temp', projects: { demo: { sessionId: ' session-1' } } },
+    { enabled: true, dataDir: 'C:/temp', projects: { demo: { sessionId: 'x'.repeat(513) } } },
+    { enabled: true, dataDir: 'C:/temp', projects: { demo: { sessionId: 'session-1' }, other: { sessionId: 'session-1' } } },
+  ]) {
+    assert.equal(validateConfig(raw).ok, false, JSON.stringify(raw));
+  }
+  const ok = validateConfig({ enabled: true, dataDir: 'C:/temp/data', projects: { demo: { sessionId: 'session-1' } } });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.active, true);
+  assert.equal(ok.paused, false);
+  assert.equal(ok.dataDir, path.resolve('C:/temp/data'));
+  assert.deepEqual(ok.projects, [{ project: 'demo', sessionId: 'session-1' }]);
+  const pausedOk = validateConfig({ enabled: true, paused: true, dataDir: 'C:/temp/data', projects: {} });
+  assert.equal(pausedOk.ok, true);
+  assert.equal(pausedOk.paused, true);
+});
+
+test('apply hot-applies volatile config updates and keeps the last valid configuration', (t) => {
+  const { dataDir } = makeTemp(t);
+  const config = Config({});
+  const write = Symbol.for('cosmokit.volatile.write');
+  const set = (key, value) => config[key][write](value);
+  const effects = [];
+  const logs = [];
+  const listeners = [];
+  const ctx = {
+    sessionController: fakeController(() => ({ error: new Error('not found') })),
+    logger: {
+      info(message) { logs.push(message); },
+      warn(message) { logs.push(message); },
+    },
+    effect(fn) { effects.push(fn); },
+    on(event, listener) {
+      if (event === 'loader/volatile-update') listeners.push(listener);
+      return () => {};
+    },
+  };
+
+  apply(ctx, config);
+  assert.equal(effects.length, 0);
+
+  set('enabled', true);
+  set('dataDir', dataDir);
+  set('projects', { demo: { sessionId: 'session-apply' } });
+  for (const listener of listeners) listener([['enabled'], ['dataDir'], ['projects']]);
+  assert.equal(effects.length, 1);
+  assert.ok(logs.some((line) => line.includes('已启用，监控 1 个项目映射')));
+
+  // Duplicate sessions make the whole candidate invalid: keep the previous monitor.
+  set('projects', { alpha: { sessionId: 'session-dup' }, beta: { sessionId: 'session-dup' } });
+  for (const listener of listeners) listener([['projects']]);
+  assert.ok(logs.some((line) => line.includes('保留上一份有效配置')));
+  assert.equal(effects.length, 1);
+
+  set('enabled', false);
+  for (const listener of listeners) listener([['enabled']]);
+  assert.equal(effects.length, 1);
+
+  const cleanup = effects[0]();
+  assert.equal(typeof cleanup, 'function');
+  cleanup();
+});
+
+test('apply registers a read-only route that reflects the live data directory', async (t) => {
+  const { root, dataDir, projectDir } = makeTemp(t);
+  projectDir('demo');
+  fs.writeFileSync(
+    path.join(dataDir, 'projects.json'),
+    JSON.stringify({
+      projects: [{ project: 'demo', path: path.join(dataDir, 'demo'), registered_at: '2027-01-02T03:00:00+09:00' }],
+    }),
+    'utf8',
+  );
+
+  const registered = [];
+  const webCtx = {
+    webServer: {
+      register(route) {
+        registered.push(route);
+        return () => {};
+      },
+    },
+    effect(fn) { return fn(); },
+  };
+  const ctx = {
+    sessionController: fakeController(() => ({ error: new Error('not found') })),
+    logger: { info() {}, warn() {} },
+    effect() {},
+    inject(deps, callback) {
+      assert.deepEqual(deps, ['webServer']);
+      callback(webCtx);
+    },
+  };
+  const config = Config({ enabled: true, dataDir, projects: {} });
+  apply(ctx, config);
+
+  assert.equal(registered.length, 1);
+  assert.equal(registered[0].kind, 'exact');
+  assert.equal(registered[0].path, '/agent-notify/projects');
+  const first = await registered[0].resource();
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('cache-control'), 'no-store');
+  assert.deepEqual(await first.json(), { ok: true, projects: ['demo'] });
+
+  config.dataDir[Symbol.for('cosmokit.volatile.write')](path.join(root, 'other-data'));
+  const second = await registered[0].resource();
+  assert.deepEqual(await second.json(), { ok: true, projects: [] });
+  assert.equal(registered.length, 1);
+});
+
+test('readRegisteredProjects mirrors the core registry rules and never offers corrupt registries', (t) => {
+  const { dataDir } = makeTemp(t);
+  assert.deepEqual(readRegisteredProjects(dataDir), { ok: true, projects: [] });
+  assert.deepEqual(readRegisteredProjects(''), { ok: true, projects: [] });
+  assert.equal(readRegisteredProjects('relative/dir').ok, false);
+
+  const file = path.join(dataDir, 'projects.json');
+  const entry = (project, extra = {}) => ({
+    project,
+    path: path.join(dataDir, project),
+    registered_at: '2027-01-02T03:00:00+09:00',
+    ...extra,
+  });
+  fs.writeFileSync(file, JSON.stringify({ projects: [entry('zeta'), entry('alpha')] }), 'utf8');
+  assert.deepEqual(readRegisteredProjects(dataDir), { ok: true, projects: ['alpha', 'zeta'] });
+
+  for (const bad of [
+    '{not json',
+    JSON.stringify({ projects: 'x' }),
+    JSON.stringify({ projects: ['demo'] }),
+    JSON.stringify({ projects: [entry('Bad Name')] }),
+    JSON.stringify({ projects: [entry('demo'), entry('demo')] }),
+    JSON.stringify({ projects: [entry('demo', { registered_at: '2027-01-02T03:00:00' })] }),
+    JSON.stringify({ projects: [entry('demo', { extra: 1 })] }),
+    JSON.stringify({ projects: [entry('demo', { path: '' })] }),
+  ]) {
+    fs.writeFileSync(file, bad, 'utf8');
+    assert.equal(readRegisteredProjects(dataDir).ok, false, bad);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v0.4.1 wake suppression: control suppression, startup backlog, window
+// budget, runtime wake state, and the pause switch.
+// ---------------------------------------------------------------------------
+
+test('stop and wait_user are never wake candidates, and only a consumed control suppresses', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'c1', type: 'stop', text: 'stop now' }));
+  writeInstruction(dir, instruction({ id: 'w1', type: 'wait_user', text: 'wait for me' }));
+  const { agent, steered } = fakeAgent({ value: 'idle' });
+  const monitor = new WakeMonitor({
+    sessionController: fakeController(() => ({ agent })),
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => NOW,
+  });
+
+  // Unclaimed controls are neither wake candidates nor suppression records.
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'none');
+  assert.equal(steered.length, 0);
+  assert.equal(readWakeState(dataDir).state.projects.demo, undefined);
+
+  writeState(dir, { ...validState(), consumed_ids: ['c1'] });
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'control');
+  assert.equal(steered.length, 0);
+  assert.deepEqual(readWakeState(dataDir).state.projects.demo.control, { id: 'c1', type: 'stop', line: 0 });
+});
+
+test('a new normal instruction after a control lifts suppression and wakes again', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'c1', type: 'wait_user', text: 'wait for me' }));
+  writeState(dir, { ...validState(), consumed_ids: ['c1'] });
+  const status = { value: 'idle' };
+  const { agent, steered } = fakeAgent(status);
+  let clock = NOW;
+  const monitor = new WakeMonitor({
+    sessionController: fakeController(() => ({ agent })),
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => clock,
+  });
+
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'control');
+  writeInstruction(dir, instruction({ id: 'n1', text: 'new work' }));
+  clock += 1;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
+  assert.equal(steered.length, 1);
+  assert.equal(steered[0].content[0].text, '[Agent Notify] demo 有新指令，请用 wait_instruction 领取执行。');
+  let saved = readWakeState(dataDir).state.projects.demo;
+  assert.equal(saved.control, null);
+  assert.deepEqual(saved.wakes, [NOW + 1]);
+
+  // A control claimed later suppresses again...
+  writeInstruction(dir, instruction({ id: 'c2', type: 'stop', text: 'stop again' }));
+  writeState(dir, { ...validState(), consumed_ids: ['c1', 'c2'] });
+  clock += 1;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'control');
+  // ...and a claimed normal instruction after it still lifts the control; with
+  // nothing unclaimed left, no further wake is sent.
+  writeInstruction(dir, instruction({ id: 'n2', text: 'already claimed' }));
+  writeState(dir, { ...validState(), consumed_ids: ['c1', 'c2', 'n1', 'n2'] });
+  clock += 1;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'none');
+  assert.equal(steered.length, 1);
+  saved = readWakeState(dataDir).state.projects.demo;
+  assert.equal(saved.control, null);
+});
+
+test('startup backlog hints once, blocks wakes until cleared, then wakes for new instructions', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'n1' }));
+  writeInstruction(dir, instruction({ id: 'n2' }));
+  writeInstruction(dir, instruction({ id: 'e1', ts: iso(NOW - 2 * 24 * HOUR), expires_at: iso(NOW - HOUR) }));
+  writeInstruction(dir, instruction({ id: 'seen1' }));
+  writeInstruction(dir, instruction({ id: 'gone1' }));
+  writeState(dir, { ...validState(), seen_ids: ['seen1'], consumed_ids: ['gone1'] });
+  const status = { value: 'idle' };
+  const { agent, steered } = fakeAgent(status);
+  let clock = NOW;
+  const monitor = new WakeMonitor({
+    sessionController: fakeController(() => ({ agent })),
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => clock,
+  });
+
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'hint');
+  assert.equal(steered.length, 1);
+  assert.equal(
+    steered[0].content[0].text,
+    '[Agent Notify] demo 启动时检测到 2 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。',
+  );
+  let saved = readWakeState(dataDir).state.projects.demo;
+  assert.deepEqual(saved.backlog, { ids: ['n1', 'n2'], hinted: true });
+  assert.deepEqual(saved.wakes, [NOW]);
+
+  clock += 5000;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'backlog');
+  assert.equal(steered.length, 1);
+
+  writeInstruction(dir, instruction({ id: 'n3' }));
+  clock += 5000;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'backlog');
+  assert.equal(steered.length, 1);
+
+  writeState(dir, { ...validState(), seen_ids: ['n1'] });
+  clock += 5000;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'backlog');
+  assert.equal(steered.length, 1);
+
+  writeState(dir, { ...validState(), seen_ids: ['n1', 'n2'] });
+  clock += 5000;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
+  assert.equal(steered.length, 2);
+  saved = readWakeState(dataDir).state.projects.demo;
+  assert.equal(saved.backlog, null);
+  assert.deepEqual(saved.wakes, [NOW, clock]);
+});
+
+test('a failed startup hint counts toward the wake budget and is retried once after the delay', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'n1' }));
+  const { agent, steered } = fakeAgent({ value: 'idle' });
+  const controller = fakeController((_id, attempt) => (attempt === 1 ? { error: new Error('sensitive token') } : { agent }));
+  let clock = NOW;
+  const logs = [];
+  const monitor = new WakeMonitor({
+    sessionController: controller,
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => clock,
+    log: (_level, message) => logs.push(message),
+  });
+
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'failed');
+  assert.equal(steered.length, 0);
+  let saved = readWakeState(dataDir).state.projects.demo;
+  assert.deepEqual(saved.backlog, { ids: ['n1'], hinted: false });
+  assert.deepEqual(saved.wakes, [NOW]);
+
+  clock += COOL_DOWN_MS;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'retry-wait');
+  clock = NOW + RETRY_DELAY_MS;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'hint');
+  assert.equal(steered.length, 1);
+  assert.equal(
+    steered[0].content[0].text,
+    '[Agent Notify] demo 启动时检测到 1 条未领取指令，请先提示用户并等待确认，不要调用 wait_instruction 或直接执行。',
+  );
+  saved = readWakeState(dataDir).state.projects.demo;
+  assert.deepEqual(saved.backlog, { ids: ['n1'], hinted: true });
+  assert.deepEqual(saved.wakes, [NOW, NOW + RETRY_DELAY_MS]);
+
+  clock += 10 * RETRY_DELAY_MS;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'backlog');
+  assert.equal(steered.length, 1);
+  assert.equal(logs.some((line) => line.includes('sensitive token')), false);
+});
+
+test('WakeMonitor allows at most three wake attempts per project in ten minutes and prunes the window', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  const { agent, steered } = fakeAgent({ value: 'idle' });
+  let clock = NOW;
+  const logs = [];
+  const monitor = new WakeMonitor({
+    sessionController: fakeController(() => ({ agent })),
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => clock,
+    log: (_level, message) => logs.push(message),
+  });
+
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'none');
+  writeInstruction(dir, instruction({ id: 'i1' }));
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
+  clock = NOW + RETRY_DELAY_MS;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'limit');
+  assert.equal(steered.length, 2);
+
+  clock = NOW + 2 * RETRY_DELAY_MS;
+  writeInstruction(dir, instruction({ id: 'i2' }));
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
+  assert.equal(steered.length, 3);
+  assert.deepEqual(readWakeState(dataDir).state.projects.demo.wakes, [
+    NOW,
+    NOW + RETRY_DELAY_MS,
+    NOW + 2 * RETRY_DELAY_MS,
+  ]);
+
+  writeInstruction(dir, instruction({ id: 'i3' }));
+  clock += 1000;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'budget');
+  assert.equal(steered.length, 3);
+  assert.ok(logs.some((line) => line.includes('10 分钟内唤醒尝试已达 3 次')));
+
+  // The cutoff is exclusive: once the oldest timestamps fall out of the
+  // window they are pruned and a wake is allowed again.
+  clock = NOW + WAKE_WINDOW_MS + 1;
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'injected');
+  assert.equal(steered.length, 4);
+  assert.deepEqual(readWakeState(dataDir).state.projects.demo.wakes, [
+    NOW + RETRY_DELAY_MS,
+    NOW + 2 * RETRY_DELAY_MS,
+    NOW + WAKE_WINDOW_MS + 1,
+  ]);
+});
+
+test('a fresh monitor honors the persisted wake window and never exceeds three attempts', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'n1' }));
+  writeWakeState(dataDir, {
+    version: 1,
+    projects: { demo: { control: null, backlog: null, wakes: [NOW, NOW + 1000, NOW + 2000] } },
+  });
+  const { agent, steered } = fakeAgent({ value: 'idle' });
+  const controller = fakeController(() => ({ agent }));
+  const monitor = new WakeMonitor({
+    sessionController: controller,
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => NOW + 3000,
+  });
+
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'budget');
+  assert.equal(steered.length, 0);
+  assert.equal(controller.calls.length, 0);
+  const saved = readWakeState(dataDir).state.projects.demo;
+  assert.deepEqual(saved.wakes, [NOW, NOW + 1000, NOW + 2000]);
+  assert.deepEqual(saved.backlog, { ids: ['n1'], hinted: false });
+});
+
+test('a corrupt wake-state fails closed without overwriting it, and recovers once fixed', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'i1' }));
+  const { agent, steered } = fakeAgent({ value: 'idle' });
+  const controller = fakeController(() => ({ agent }));
+  const logs = [];
+  const monitor = new WakeMonitor({
+    sessionController: controller,
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => NOW,
+    log: (_level, message) => logs.push(message),
+  });
+  const file = wakeStatePath(dataDir);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+
+  for (const bad of [
+    '{bad',
+    JSON.stringify({ version: 2, projects: {} }),
+    JSON.stringify({ version: 1, projects: { demo: { backlog: { ids: [], hinted: false } } } }),
+  ]) {
+    fs.writeFileSync(file, bad, 'utf8');
+    assert.equal(await monitor.evaluate(monitor.projects[0]), 'unavailable');
+    assert.equal(fs.readFileSync(file, 'utf8'), bad);
+    assert.equal(steered.length, 0);
+    assert.equal(controller.calls.length, 0);
+  }
+  assert.ok(logs.some((line) => line.includes('唤醒状态文件')));
+  assert.ok(logs.some((line) => line.includes('wake-state.json')));
+
+  // Fixing the file lets the monitor recover without a restart.
+  writeWakeState(dataDir, emptyWakeState());
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'hint');
+  assert.equal(steered.length, 1);
+});
+
+test('an unreadable wake-state is reported and never overwritten', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'i1' }));
+  const { agent, steered } = fakeAgent({ value: 'idle' });
+  const file = wakeStatePath(dataDir);
+  fs.mkdirSync(file, { recursive: true });
+  const monitor = new WakeMonitor({
+    sessionController: fakeController(() => ({ agent })),
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => NOW,
+  });
+
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'unavailable');
+  assert.equal(steered.length, 0);
+  assert.equal(fs.statSync(file).isDirectory(), true);
+});
+
+test('a failed wake-state write aborts the attempt before steering and leaves no temp file', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'i1' }));
+  const { agent, steered } = fakeAgent({ value: 'idle' });
+  const controller = fakeController(() => ({ agent }));
+  const logs = [];
+  const monitor = new WakeMonitor({
+    sessionController: controller,
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => NOW,
+    log: (_level, message) => logs.push(message),
+  });
+
+  const originalRename = fs.renameSync;
+  fs.renameSync = () => {
+    throw new Error('disk full');
+  };
+  try {
+    assert.equal(await monitor.evaluate(monitor.projects[0]), 'write-failed');
+  } finally {
+    fs.renameSync = originalRename;
+  }
+  assert.equal(steered.length, 0);
+  assert.equal(controller.calls.length, 0);
+  assert.ok(logs.some((line) => line.includes('写入唤醒状态文件失败')));
+  assert.deepEqual(fs.readdirSync(path.dirname(wakeStatePath(dataDir))), []);
+
+  // The failed first evaluation did not count as initialized: once writing
+  // works again the startup backlog is still recorded and hinted.
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'hint');
+  assert.equal(steered.length, 1);
+  assert.deepEqual(readWakeState(dataDir).state.projects.demo.backlog, { ids: ['i1'], hinted: true });
+});
+
+test('wake state is validated strictly and written atomically', (t) => {
+  const { dataDir } = makeTemp(t);
+  const file = wakeStatePath(dataDir);
+  assert.equal(file, path.join(dataDir, '.dsh-agent-notify', 'wake-state.json'));
+  assert.deepEqual(readWakeState(dataDir), { ok: true, state: { version: 1, projects: {} } });
+
+  writeWakeState(dataDir, {
+    version: 1,
+    projects: {
+      demo: {
+        control: { id: 'c1', type: 'stop', line: 3 },
+        backlog: { ids: ['b2', 'b1'], hinted: true },
+        wakes: [NOW, NOW + 1],
+      },
+    },
+  });
+  assert.deepEqual(fs.readdirSync(path.dirname(file)), ['wake-state.json']);
+  assert.deepEqual(readWakeState(dataDir), {
+    ok: true,
+    state: {
+      version: 1,
+      projects: {
+        demo: {
+          control: { id: 'c1', type: 'stop', line: 3 },
+          backlog: { ids: ['b1', 'b2'], hinted: true },
+          wakes: [NOW, NOW + 1],
+        },
+      },
+    },
+  });
+
+  // Omitted per-project fields default to empty rather than corrupt.
+  fs.writeFileSync(file, JSON.stringify({ version: 1, projects: { demo: {} } }), 'utf8');
+  assert.deepEqual(readWakeState(dataDir), {
+    ok: true,
+    state: { version: 1, projects: { demo: { control: null, backlog: null, wakes: [] } } },
+  });
+
+  const badStates = [
+    [],
+    { version: 1, projects: {}, extra: true },
+    { version: 2, projects: {} },
+    { version: 1, projects: [] },
+    { version: 1, projects: { 'Bad Name': {} } },
+    { version: 1, projects: { demo: { extra: true } } },
+    { version: 1, projects: { demo: { control: { id: '', type: 'stop', line: 0 } } } },
+    { version: 1, projects: { demo: { control: { id: 'c', type: 'instruction', line: 0 } } } },
+    { version: 1, projects: { demo: { control: { id: 'c', type: 'stop', line: -1 } } } },
+    { version: 1, projects: { demo: { control: { id: 'c', type: 'stop', line: 1.5 } } } },
+    { version: 1, projects: { demo: { backlog: { ids: [], hinted: false } } } },
+    { version: 1, projects: { demo: { backlog: { ids: ['a', 'a'], hinted: false } } } },
+    { version: 1, projects: { demo: { backlog: { ids: ['a'], hinted: 'no' } } } },
+    { version: 1, projects: { demo: { backlog: { ids: [''], hinted: false } } } },
+    { version: 1, projects: { demo: { wakes: [1, 2, 3, 4] } } },
+    { version: 1, projects: { demo: { wakes: ['x'] } } },
+    { version: 1, projects: { demo: { wakes: [null] } } },
+  ];
+  for (const bad of badStates) {
+    fs.writeFileSync(file, JSON.stringify(bad), 'utf8');
+    assert.deepEqual(readWakeState(dataDir), { ok: false, reason: 'wake-state-corrupt' }, JSON.stringify(bad));
+  }
+  fs.writeFileSync(file, '{not json', 'utf8');
+  assert.deepEqual(readWakeState(dataDir), { ok: false, reason: 'wake-state-corrupt' });
+
+  fs.rmSync(file);
+  fs.mkdirSync(file);
+  assert.deepEqual(readWakeState(dataDir), { ok: false, reason: 'wake-state-unreadable' });
+  fs.rmSync(file, { recursive: true });
+  writeWakeState(dataDir, emptyWakeState());
+  assert.deepEqual(readWakeState(dataDir), { ok: true, state: { version: 1, projects: {} } });
+});
+
+test('a paused monitor never polls, steers, or writes wake state', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  const dir = projectDir();
+  writeInstruction(dir, instruction({ id: 'i1' }));
+  const { agent, steered } = fakeAgent({ value: 'idle' });
+  const controller = fakeController(() => ({ agent }));
+  const monitor = new WakeMonitor({
+    sessionController: controller,
+    dataDir,
+    projects: [{ project: 'demo', sessionId: 'session-demo' }],
+    now: () => NOW,
+    paused: true,
+  });
+
+  monitor.start();
+  assert.equal(monitor.timer, null);
+  await monitor.tick();
+  assert.equal(await monitor.evaluate(monitor.projects[0]), 'paused');
+  assert.equal(controller.calls.length, 0);
+  assert.equal(steered.length, 0);
+  assert.equal(fs.existsSync(path.join(dataDir, WAKE_STATE_DIR)), false);
+});
+
+test('apply pauses without touching state and clears control, backlog, and budget when resumed', async (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  projectDir('demo');
+  const config = Config({ enabled: true, paused: true, dataDir, projects: { demo: { sessionId: 'session-paused' } } });
+  const write = Symbol.for('cosmokit.volatile.write');
+  const set = (key, value) => config[key][write](value);
+  const effects = [];
+  const logs = [];
+  const listeners = [];
+  const ctx = {
+    sessionController: fakeController(() => ({ error: new Error('not found') })),
+    logger: {
+      info(message) { logs.push(message); },
+      warn(message) { logs.push(message); },
+    },
+    effect(fn) { effects.push(fn); },
+    on(event, listener) {
+      if (event === 'loader/volatile-update') listeners.push(listener);
+      return () => {};
+    },
+  };
+  const fire = (paths) => {
+    for (const listener of listeners) listener(paths);
+  };
+
+  writeWakeState(dataDir, {
+    version: 1,
+    projects: {
+      demo: {
+        control: { id: 'c1', type: 'stop', line: 2 },
+        backlog: { ids: ['n1'], hinted: true },
+        wakes: [NOW - 1000, NOW - 2000, NOW - 3000],
+      },
+    },
+  });
+  const before = fs.readFileSync(wakeStatePath(dataDir), 'utf8');
+
+  apply(ctx, config);
+  assert.equal(effects.length, 0);
+  assert.equal(fs.readFileSync(wakeStatePath(dataDir), 'utf8'), before);
+  assert.ok(logs.some((line) => line.includes('已暂停自动唤醒：不轮询、不唤醒、不计次、不写状态文件')));
+  assert.equal(logs.some((line) => line.includes('已启用，监控')), false);
+
+  set('paused', false);
+  fire([['paused']]);
+  assert.equal(effects.length, 1);
+  assert.deepEqual(readWakeState(dataDir).state, { version: 1, projects: {} });
+  assert.ok(logs.some((line) => line.includes('已恢复自动唤醒：已清除控制抑制、启动积压与窗口预算')));
+  assert.ok(logs.some((line) => line.includes('已启用，监控 1 个项目映射')));
+  await new Promise((resolve) => setImmediate(resolve));
+
+  set('paused', true);
+  fire([['paused']]);
+  assert.ok(logs.some((line) => line.includes('已暂停自动唤醒：不轮询、不唤醒、不计次、不写状态文件')));
+  const snapshot = fs.readFileSync(wakeStatePath(dataDir), 'utf8');
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fs.readFileSync(wakeStatePath(dataDir), 'utf8'), snapshot);
+
+  const cleanup = effects[0]();
+  assert.equal(typeof cleanup, 'function');
+  cleanup();
+});
+
+test('apply does not start monitoring when clearing the wake state on resume fails', (t) => {
+  const { dataDir, projectDir } = makeTemp(t);
+  projectDir('demo');
+  fs.writeFileSync(path.join(dataDir, WAKE_STATE_DIR), 'blocker', 'utf8');
+  const config = Config({ enabled: true, paused: true, dataDir, projects: { demo: { sessionId: 'session-paused' } } });
+  const write = Symbol.for('cosmokit.volatile.write');
+  const effects = [];
+  const logs = [];
+  const listeners = [];
+  const ctx = {
+    sessionController: fakeController(() => ({ error: new Error('not found') })),
+    logger: {
+      info(message) { logs.push(message); },
+      warn(message) { logs.push(message); },
+    },
+    effect(fn) { effects.push(fn); },
+    on(event, listener) {
+      if (event === 'loader/volatile-update') listeners.push(listener);
+      return () => {};
+    },
+  };
+
+  apply(ctx, config);
+  config.paused[write](false);
+  for (const listener of listeners) listener([['paused']]);
+  assert.equal(effects.length, 0);
+  assert.ok(logs.some((line) => line.includes('恢复自动唤醒时清除唤醒状态失败，暂不启动监控')));
+  assert.equal(logs.some((line) => line.includes('已启用，监控')), false);
+  assert.equal(fs.readFileSync(path.join(dataDir, WAKE_STATE_DIR), 'utf8'), 'blocker');
+});
+
+test('the settings page exposes a pause switch next to enable', () => {
+  const client = fs.readFileSync(path.join(PACKAGE_DIR, 'client.js'), 'utf8');
+  assert.ok(client.includes("path: ['paused']"));
+  assert.ok(client.includes('已暂停自动唤醒 — 点击恢复'));
+  assert.ok(client.includes('未暂停自动唤醒 — 点击暂停'));
+  assert.ok(client.includes('已恢复自动唤醒（已清除抑制、积压与预算）'));
+  assert.equal(client.includes('config.json'), false);
 });
