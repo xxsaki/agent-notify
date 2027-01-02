@@ -1,4 +1,4 @@
-"""Agent Notify v0.6.0 的单元测试、CLI 与协议集成测试。
+"""Agent Notify v0.7.0 的单元测试、CLI 与协议集成测试。
 
 全部使用模拟 SMTP 和临时目录，不读取用户本地配置、不发送真实邮件。
 运行方式（项目根目录）：python -m unittest discover -s tests -v
@@ -102,7 +102,7 @@ class TemporaryProjectMixin(unittest.TestCase):
 
 class ParameterAndCompositionTests(unittest.TestCase):
     def test_version_and_tool_schema(self) -> None:
-        self.assertEqual(an.__version__, "0.6.0")
+        self.assertEqual(an.__version__, "0.7.0")
         schema = an.TOOL_DEFINITION
         self.assertEqual(schema["name"], "notify")
         properties = schema["inputSchema"]["properties"]
@@ -983,7 +983,7 @@ class ProtocolTests(TemporaryProjectMixin):
         self.assertEqual(result["protocolVersion"], "2025-06-18")
         self.assertEqual(result["capabilities"], {"tools": {}})
         self.assertEqual(
-            result["serverInfo"], {"name": "agent-notify", "version": "0.6.0"}
+            result["serverInfo"], {"name": "agent-notify", "version": "0.7.0"}
         )
 
     def test_initialize_unsupported_version_falls_back(self) -> None:
@@ -1245,7 +1245,7 @@ class StdioSubprocessTests(TemporaryProjectMixin):
             self.assertTrue(text.startswith("{"))
             self.assertTrue(text.endswith("}"))
         self.assertEqual([item["id"] for item in responses], [1, 2, 3, 4, 5, 6])
-        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.6.0")
+        self.assertEqual(responses[0]["result"]["serverInfo"]["version"], "0.7.0")
         self.assertEqual(responses[1]["result"], {})
         self.assertEqual(
             [tool["name"] for tool in responses[2]["result"]["tools"]],
@@ -2173,6 +2173,7 @@ class V03CliTests(TemporaryProjectMixin):
             "notify",
             "wait",
             "test-mail",
+            "migrate-dsh-plugin",
         ):
             self.assertIn(name, completed.stdout)
         for bad_args in (
@@ -3432,7 +3433,7 @@ class V03DoctorCoverageTests(TemporaryProjectMixin):
             "660000",
             "notify",
             "wait_instruction",
-            "0.6.0",
+            "0.7.0",
         ):
             self.assertIn(marker, report)
 
@@ -4081,6 +4082,353 @@ class TestMailTests(TemporaryProjectMixin, FakeSMTPMixin):
         self.assertNotIn("Traceback", stderr.getvalue())
         self.assertNotIn(SECRET_PASSWORD, stdout.getvalue() + stderr.getvalue())
         self.assertNotIn(SECRET_USERNAME, stdout.getvalue() + stderr.getvalue())
+
+
+class MigrateDshPluginTests(unittest.TestCase):
+    SESSION_SENTINEL = "session-sentinel-do-not-print-1234"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp = Path(self._tmp.name)
+        self.dsh_home = self.tmp / "dsh-home"
+        self.profile_dir = self.dsh_home / "profiles" / "desktop"
+        self.profile_dir.mkdir(parents=True)
+        self.data_dir = self.tmp / "data"
+        self.package_path = self.profile_dir / "package.json"
+        self.patch_path = self.profile_dir / "cordis.patch.yml"
+        self.old_plugin_dir = self.tmp / "agent-notify" / "dsh-agent-notify"
+        self.old_plugin_dir.mkdir(parents=True)
+        self.new_plugin_dir = self.tmp / "agent-notify" / "dsh-muse-dispatch"
+        self.new_plugin_dir.mkdir(parents=True)
+        self.plugin_link = "link:" + self.old_plugin_dir.as_posix()
+        self.package_data = {
+            "name": "dsh-profile-desktop",
+            "private": True,
+            "dependencies": {
+                "dsh-agent-notify": self.plugin_link,
+                "other-plugin": "link:" + (self.tmp / "other-plugin").as_posix(),
+            },
+            "dsh": {"profile": {"bundles": ["dsh-base", "dsh-agent-notify"]}},
+        }
+        self.write_package()
+        self.patch_lines = [
+            "# DSH profile patch",
+            "- id: other-plugin",
+            "  name: 'other-plugin'",
+            "  config:",
+            "    enabled: true",
+            "- id: agent-notify-wake",
+            "  name: 'dsh-agent-notify'",
+            "  config:",
+            "    enabled: true",
+            "    dataDir: '" + self.data_dir.as_posix() + "'",
+            "    projects:",
+            "      agent-notify:",
+            "        sessionId: '" + self.SESSION_SENTINEL + "'",
+            "",
+        ]
+        self.write_patch(self.patch_lines)
+        self.old_wake = self.data_dir / ".dsh-agent-notify" / "wake-state.json"
+        self.old_wake.parent.mkdir(parents=True)
+        self.old_wake.write_text('{"version":1,"projects":{}}\n', encoding="utf-8")
+
+    def write_package(self, trailing_newline: bool = True) -> None:
+        text = json.dumps(self.package_data, ensure_ascii=False, indent=2)
+        if trailing_newline:
+            text += "\n"
+        self.package_path.write_text(text, encoding="utf-8")
+
+    def write_patch(self, lines: list[str]) -> None:
+        self.patch_path.write_text("\n".join(lines), encoding="utf-8")
+
+    def test_plan_package_json_migration_renames_dependency_and_bundle(self) -> None:
+        migrated, changes = an._plan_package_json_migration(self.package_data)
+        deps = migrated["dependencies"]
+        self.assertNotIn("dsh-agent-notify", deps)
+        self.assertEqual(
+            deps["dsh-muse-dispatch"], "link:" + self.new_plugin_dir.as_posix()
+        )
+        self.assertIn("other-plugin", deps)
+        self.assertEqual(
+            migrated["dsh"]["profile"]["bundles"], ["dsh-base", "dsh-muse-dispatch"]
+        )
+        self.assertEqual(
+            self.package_data["dependencies"]["dsh-agent-notify"], self.plugin_link
+        )
+        self.assertEqual(len(changes), 2)
+
+    def test_plan_package_json_migration_keeps_link_target_when_new_dir_missing(self) -> None:
+        missing = self.tmp / "nope" / "dsh-agent-notify"
+        migrated, _ = an._plan_package_json_migration(
+            {
+                "dependencies": {"dsh-agent-notify": "link:" + missing.as_posix()},
+                "dsh": {"profile": {"bundles": ["dsh-agent-notify"]}},
+            }
+        )
+        self.assertEqual(
+            migrated["dependencies"]["dsh-muse-dispatch"], "link:" + missing.as_posix()
+        )
+
+    def test_plan_package_json_migration_handles_existing_new_key(self) -> None:
+        same = {
+            "dependencies": {
+                "dsh-agent-notify": self.plugin_link,
+                "dsh-muse-dispatch": "link:" + self.new_plugin_dir.as_posix(),
+            },
+            "dsh": {"profile": {"bundles": ["dsh-muse-dispatch", "dsh-agent-notify"]}},
+        }
+        migrated, _ = an._plan_package_json_migration(same)
+        self.assertEqual(
+            migrated["dependencies"],
+            {"dsh-muse-dispatch": "link:" + self.new_plugin_dir.as_posix()},
+        )
+        self.assertEqual(
+            migrated["dsh"]["profile"]["bundles"], ["dsh-muse-dispatch"]
+        )
+        conflict = {
+            "dependencies": {
+                "dsh-agent-notify": self.plugin_link,
+                "dsh-muse-dispatch": "0.7.0",
+            }
+        }
+        with self.assertRaises(an.ToolError):
+            an._plan_package_json_migration(conflict)
+
+    def test_plan_patch_migration_rewrites_old_override_and_preserves_config(self) -> None:
+        lines = list(self.patch_lines)
+        new_lines, changes, data_dir = an._plan_patch_migration(lines)
+        self.assertEqual(data_dir, self.data_dir.as_posix())
+        text = "\n".join(new_lines)
+        self.assertIn("- id: muse-dispatch", text)
+        self.assertIn("  name: 'dsh-muse-dispatch'", text)
+        self.assertNotIn("agent-notify-wake", text)
+        self.assertNotIn("dsh-agent-notify", text)
+        self.assertEqual(len(changes), 2)
+        old_start = lines.index("- id: agent-notify-wake")
+        old_config = lines[old_start + 3 : old_start + 8]
+        new_start = new_lines.index("- id: muse-dispatch")
+        self.assertEqual(new_lines[new_start + 3 : new_start + 8], old_config)
+        self.assertEqual(new_lines[:old_start], lines[:old_start])
+        self.assertEqual(len(new_lines), len(lines))
+
+    def test_plan_patch_migration_merges_into_existing_new_override(self) -> None:
+        default_new = [
+            "- id: muse-dispatch",
+            "  name: 'dsh-muse-dispatch'",
+            "  config:",
+            "    enabled: false",
+            "    dataDir: ''",
+            "    projects: {}",
+        ]
+        lines = self.patch_lines[:-1] + default_new + [""]
+        new_lines, changes, data_dir = an._plan_patch_migration(lines)
+        text = "\n".join(new_lines)
+        self.assertEqual(text.count("- id: muse-dispatch"), 1)
+        self.assertNotIn("agent-notify-wake", text)
+        self.assertNotIn("    projects: {}", text)
+        self.assertIn("        sessionId: '" + self.SESSION_SENTINEL + "'", text)
+        old_start = lines.index("- id: agent-notify-wake")
+        old_config = lines[old_start + 3 : old_start + 8]
+        new_start = new_lines.index("- id: muse-dispatch")
+        self.assertEqual(new_lines[new_start + 3 : new_start + 8], old_config)
+        self.assertEqual(data_dir, self.data_dir.as_posix())
+        self.assertEqual(len(changes), 1)
+        # 新条目在旧条目之前时同样合并到新条目并删旧。
+        reordered = default_new + self.patch_lines[5:-1] + [""]
+        merged, _, _ = an._plan_patch_migration(reordered)
+        merged_text = "\n".join(merged)
+        self.assertEqual(merged_text.count("- id: muse-dispatch"), 1)
+        self.assertNotIn("agent-notify-wake", merged_text)
+        self.assertIn("    enabled: true", merged_text)
+        self.assertNotIn("    enabled: false", merged_text)
+
+    def test_plan_patch_migration_aborts_on_insert_with_plugin_row_id(self) -> None:
+        insert = [
+            "- insert:",
+            "    - id: agent-notify-wake",
+            "      name: 'dsh-agent-notify'",
+        ]
+        lines = self.patch_lines[:-1] + insert + [""]
+        with self.assertRaises(an.ToolError) as ctx:
+            an._plan_patch_migration(lines)
+        self.assertIn("insert", str(ctx.exception))
+        self.assertIn("agent-notify-wake", str(ctx.exception))
+        # 同一列表里用新行 id 手写 insert 也要中止。
+        insert_new = [
+            "- insert:",
+            "    - id: muse-dispatch",
+            "      name: 'dsh-muse-dispatch'",
+        ]
+        with self.assertRaises(an.ToolError):
+            an._plan_patch_migration(self.patch_lines[:-1] + insert_new + [""])
+
+    def test_plan_patch_migration_rejects_mismatched_or_duplicate_override(self) -> None:
+        mismatch = list(self.patch_lines)
+        mismatch[6] = "  name: 'some-other-plugin'"
+        with self.assertRaises(an.ToolError):
+            an._plan_patch_migration(mismatch)
+        duplicated = self.patch_lines[:-1] + self.patch_lines[5:-1] + [""]
+        with self.assertRaises(an.ToolError):
+            an._plan_patch_migration(duplicated)
+
+    def test_run_migrate_dsh_plugin_dry_run_then_apply_then_idempotent(self) -> None:
+        package_before = self.package_path.read_text(encoding="utf-8")
+        patch_before = self.patch_path.read_text(encoding="utf-8")
+        code, report = an.run_migrate_dsh_plugin(
+            dsh_home=str(self.dsh_home), apply=False
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("预演", report)
+        self.assertIn("dsh-agent-notify → dsh-muse-dispatch", report)
+        self.assertNotIn(self.SESSION_SENTINEL, report)
+        self.assertEqual(self.package_path.read_text(encoding="utf-8"), package_before)
+        self.assertEqual(self.patch_path.read_text(encoding="utf-8"), patch_before)
+        self.assertFalse((self.data_dir / ".dsh-muse-dispatch").exists())
+        self.assertEqual(list(self.profile_dir.glob("*.bak-*")), [])
+        code, report = an.run_migrate_dsh_plugin(
+            dsh_home=str(self.dsh_home), apply=True
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("已备份", report)
+        self.assertNotIn(self.SESSION_SENTINEL, report)
+        migrated_package = json.loads(self.package_path.read_text(encoding="utf-8"))
+        self.assertIn("dsh-muse-dispatch", migrated_package["dependencies"])
+        self.assertNotIn("dsh-agent-notify", migrated_package["dependencies"])
+        self.assertEqual(
+            migrated_package["dsh"]["profile"]["bundles"],
+            ["dsh-base", "dsh-muse-dispatch"],
+        )
+        migrated_patch = self.patch_path.read_text(encoding="utf-8")
+        self.assertIn("- id: muse-dispatch", migrated_patch)
+        self.assertIn("  name: 'dsh-muse-dispatch'", migrated_patch)
+        self.assertNotIn("agent-notify-wake", migrated_patch)
+        self.assertIn("    dataDir: '" + self.data_dir.as_posix() + "'", migrated_patch)
+        self.assertIn(
+            "        sessionId: '" + self.SESSION_SENTINEL + "'", migrated_patch
+        )
+        package_backups = list(self.profile_dir.glob("package.json.bak-*"))
+        patch_backups = list(self.profile_dir.glob("cordis.patch.yml.bak-*"))
+        self.assertEqual(len(package_backups), 1)
+        self.assertEqual(len(patch_backups), 1)
+        self.assertEqual(package_backups[0].read_text(encoding="utf-8"), package_before)
+        self.assertEqual(patch_backups[0].read_text(encoding="utf-8"), patch_before)
+        new_wake = self.data_dir / ".dsh-muse-dispatch" / "wake-state.json"
+        self.assertTrue(new_wake.is_file())
+        self.assertEqual(new_wake.read_bytes(), self.old_wake.read_bytes())
+        self.assertTrue(self.old_wake.is_file())
+        # 幂等：再次运行不再改动，也不再新增备份。
+        package_after = self.package_path.read_text(encoding="utf-8")
+        patch_after = self.patch_path.read_text(encoding="utf-8")
+        code, report = an.run_migrate_dsh_plugin(
+            dsh_home=str(self.dsh_home), apply=True
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("没有需要迁移的改动", report)
+        self.assertEqual(self.package_path.read_text(encoding="utf-8"), package_after)
+        self.assertEqual(self.patch_path.read_text(encoding="utf-8"), patch_after)
+        self.assertEqual(len(list(self.profile_dir.glob("*.bak-*"))), 2)
+
+    def test_run_migrate_preserves_crlf_and_utf8_bom(self) -> None:
+        package_text = (
+            json.dumps(self.package_data, ensure_ascii=False, indent=2).replace(
+                "\n", "\r\n"
+            )
+            + "\r\n"
+        )
+        self.package_path.write_bytes(b"\xef\xbb\xbf" + package_text.encode("utf-8"))
+        patch_text = "\r\n".join(self.patch_lines)
+        self.patch_path.write_bytes(b"\xef\xbb\xbf" + patch_text.encode("utf-8"))
+        code, report = an.run_migrate_dsh_plugin(
+            dsh_home=str(self.dsh_home), apply=True
+        )
+        self.assertEqual(code, 0, report)
+        raw_package = self.package_path.read_bytes()
+        self.assertTrue(raw_package.startswith(b"\xef\xbb\xbf"))
+        self.assertIn(b"\r\n", raw_package)
+        self.assertNotIn(b"\n", raw_package.replace(b"\r\n", b""))
+        raw_patch = self.patch_path.read_bytes()
+        self.assertTrue(raw_patch.startswith(b"\xef\xbb\xbf"))
+        self.assertIn("- id: muse-dispatch".encode("utf-8"), raw_patch)
+        self.assertNotIn(b"\n", raw_patch[3:].replace(b"\r\n", b""))
+
+    def test_run_migrate_rejects_home_patch_mentioning_plugin(self) -> None:
+        home_patch = self.dsh_home / "cordis.patch.yml"
+        home_patch.write_text(
+            "- id: agent-notify-wake\n  name: 'dsh-agent-notify'\n",
+            encoding="utf-8",
+        )
+        with self.assertRaises(an.ToolError) as ctx:
+            an.run_migrate_dsh_plugin(dsh_home=str(self.dsh_home), apply=False)
+        self.assertIn("home patch", str(ctx.exception))
+        self.assertEqual(
+            self.package_path.read_text(encoding="utf-8"),
+            json.dumps(self.package_data, ensure_ascii=False, indent=2) + "\n",
+        )
+
+    def test_run_migrate_skips_wake_state_when_new_file_differs(self) -> None:
+        target = self.data_dir / ".dsh-muse-dispatch" / "wake-state.json"
+        target.parent.mkdir(parents=True)
+        target.write_text('{"version":1,"projects":{"other":{}}}\n', encoding="utf-8")
+        before = target.read_bytes()
+        code, report = an.run_migrate_dsh_plugin(
+            dsh_home=str(self.dsh_home), apply=True
+        )
+        self.assertEqual(code, 0)
+        self.assertIn("跳过复制", report)
+        self.assertEqual(target.read_bytes(), before)
+        self.assertTrue(self.old_wake.is_file())
+
+    def test_run_migrate_missing_profile_raises_tool_error(self) -> None:
+        with self.assertRaises(an.ToolError):
+            an.run_migrate_dsh_plugin(dsh_home=str(self.tmp / "no-such-home"))
+
+    def test_cli_parser_migrate_defaults_to_dry_run(self) -> None:
+        parser = an.build_cli_parser()
+        parsed = parser.parse_args(["migrate-dsh-plugin"])
+        self.assertIsNone(parsed.profile)
+        self.assertIsNone(parsed.dsh_home)
+        self.assertFalse(parsed.apply)
+        explicit = parser.parse_args(
+            ["migrate-dsh-plugin", "--profile", "p1", "--dsh-home", "H", "--apply"]
+        )
+        self.assertEqual(explicit.profile, "p1")
+        self.assertEqual(explicit.dsh_home, "H")
+        self.assertTrue(explicit.apply)
+
+    def test_cli_migrate_dsh_plugin_dry_run_without_config_file(self) -> None:
+        env = os.environ.copy()
+        env[an.CONFIG_ENV] = str(self.tmp / "missing-config.json")
+        env[an.DATA_DIR_ENV] = str(self.tmp / "unused-data")
+        env["PYTHONIOENCODING"] = "utf-8"
+        package_before = self.package_path.read_text(encoding="utf-8")
+        completed = subprocess.run(
+            [
+                sys.executable,
+                "-X",
+                "utf8",
+                str(PROJECT_ROOT / "agent_notify.py"),
+                "migrate-dsh-plugin",
+                "--dsh-home",
+                str(self.dsh_home),
+                "--profile",
+                "desktop",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            cwd=str(self.tmp),
+            env=env,
+            timeout=15,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("预演", completed.stdout)
+        self.assertNotIn(self.SESSION_SENTINEL, completed.stdout + completed.stderr)
+        self.assertEqual(self.package_path.read_text(encoding="utf-8"), package_before)
+        self.assertFalse((self.data_dir / ".dsh-muse-dispatch").exists())
 
 
 if __name__ == "__main__":

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Muse Dispatch",
+    "description": "Muse Dispatch is the optional DeepSeek Harness plugin for Agent Notify, dedicated to Muse task dispatch: it watches the Agent Notify project files you explicitly map to existing DSH sessions. When a mapped session is idle and its project has an unexpired instruction that wait_instruction has not delivered, the plugin asks that session to call wait_instruction and collect it. It never reads notify config, sends mail, creates a session, or marks an instruction consumed. Requires the Agent Notify MCP server in the same harness. Checks every 5 seconds and retries an unchanged instruction set at most twice. Disable the plugin to stop all polling."
+  }
+}

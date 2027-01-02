@@ -19,7 +19,7 @@ import { randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import z from '@deepseek-ai/schemastery';
 
-export const name = 'dsh-agent-notify';
+export const name = 'dsh-muse-dispatch';
 export const inject = ['sessionController'];
 
 /**
@@ -42,7 +42,7 @@ export const RETRY_DELAY_MS = 120_000;
 export const MAX_WAKE_ATTEMPTS = 2;
 export const WAKE_WINDOW_MS = 10 * 60 * 1000;
 export const MAX_WAKES_PER_WINDOW = 3;
-export const WAKE_STATE_DIR = '.dsh-agent-notify';
+export const WAKE_STATE_DIR = '.dsh-muse-dispatch';
 export const WAKE_STATE_FILE = 'wake-state.json';
 
 const NOTICE_RATE_LIMIT_MS = 60_000;
@@ -52,8 +52,8 @@ const INSTRUCTION_TYPES = new Set(['instruction', 'wait_user', 'stop']);
 const MAX_INSTRUCTION_CHARS = 4000;
 const ISO_WITH_ZONE = /(?:Z|[+-]\d{2}:?\d{2})$/i;
 
-export const EMAIL_ROUTE = '/agent-notify/email';
-export const EMAIL_TEST_ROUTE = '/agent-notify/email/test';
+export const EMAIL_ROUTE = '/muse-dispatch/email';
+export const EMAIL_TEST_ROUTE = '/muse-dispatch/email/test';
 export const EMAIL_BODY_LIMIT = 16 * 1024;
 export const EMAIL_TEST_TIMEOUT_MS = 30_000;
 const EMAIL_OUTPUT_LIMIT = 8 * 1024;
@@ -133,7 +133,7 @@ function isRecord(value) {
  */
 function createLogger(ctx) {
   return (level, message) => {
-    const text = `[dsh-agent-notify] ${message}`;
+    const text = `[dsh-muse-dispatch] ${message}`;
     try {
       const logger = ctx?.logger;
       if (logger && typeof logger[level] === 'function') {
@@ -451,7 +451,7 @@ function hasControlChars(value) {
 
 /**
  * Resolve the core Agent Notify config/script paths. The plugin directory is
- * `<core>/dsh-agent-notify/`, so by default the core config lives next to the
+ * `<core>/dsh-muse-dispatch/`, so by default the core config lives next to the
  * core script (`<core>/config.json`). `coreConfigPath` overrides the config
  * file; the script is looked for next to the plugin's parent directory first,
  * then next to the config file. A relative `AGENT_NOTIFY_CONFIG` is resolved
@@ -927,7 +927,7 @@ function sendJson(res, status, payload, extraHeaders) {
 }
 
 /**
- * HTTP handler for `/agent-notify/email`: GET returns the redacted mail
+ * HTTP handler for `/muse-dispatch/email`: GET returns the redacted mail
  * settings; POST validates and saves them into the core's config.json.
  * The webserver requires an authenticated Peer; POST additionally rejects
  * cross-origin requests and non-JSON bodies.
@@ -977,7 +977,7 @@ export function createEmailHandler(config, deps = {}) {
 }
 
 /**
- * HTTP handler for `/agent-notify/email/test`: POST asks the core to send a
+ * HTTP handler for `/muse-dispatch/email/test`: POST asks the core to send a
  * real test mail. Same guards as the save route; no mail settings are accepted
  * from the request body.
  *
@@ -1382,7 +1382,7 @@ function validateWakeState(raw) {
 }
 
 /**
- * Read `<dataDir>/.dsh-agent-notify/wake-state.json`. A missing file is an
+ * Read `<dataDir>/.dsh-muse-dispatch/wake-state.json`. A missing file is an
  * empty state; an unreadable or malformed file is reported as an error so the
  * monitor can fail closed without overwriting it.
  *
@@ -1910,10 +1910,10 @@ export function apply(ctx, config) {
             webCtx.webServer.register(
               {
                 kind: 'exact',
-                path: '/agent-notify/projects',
+                path: '/muse-dispatch/projects',
                 resource: createProjectsResource(config),
               },
-              'dsh-agent-notify: registered projects route',
+              'dsh-muse-dispatch: registered projects route',
             ),
           );
           disposers.push(
@@ -1924,7 +1924,7 @@ export function apply(ctx, config) {
                 auth: 'required',
                 handler: createEmailHandler(config, { log }),
               },
-              'dsh-agent-notify: email settings route',
+              'dsh-muse-dispatch: email settings route',
             ),
           );
           disposers.push(
@@ -1935,7 +1935,7 @@ export function apply(ctx, config) {
                 auth: 'required',
                 handler: createEmailTestHandler(config, { log }),
               },
-              'dsh-agent-notify: email test route',
+              'dsh-muse-dispatch: email test route',
             ),
           );
         } catch (error) {
@@ -1957,7 +1957,7 @@ export function apply(ctx, config) {
             }
           }
         };
-      }, 'dsh-agent-notify: local routes');
+      }, 'dsh-muse-dispatch: local routes');
     });
   }
 }

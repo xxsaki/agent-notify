@@ -28,7 +28,7 @@ from email.utils import formatdate, make_msgid
 from pathlib import Path
 from typing import Any, BinaryIO, Iterator, Mapping
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 
 SERVER_NAME = "agent-notify"
 TOOL_NAME = "notify"
@@ -3019,6 +3019,537 @@ def _expires_hours_argument(value: str) -> int:
     return parsed
 
 
+# ---------------------------------------------------------------------------
+# DSH 插件改名迁移：dsh-agent-notify → dsh-muse-dispatch
+# ---------------------------------------------------------------------------
+
+DSH_PLUGIN_OLD_PACKAGE = "dsh-agent-notify"
+DSH_PLUGIN_NEW_PACKAGE = "dsh-muse-dispatch"
+DSH_PLUGIN_OLD_ROW_ID = "agent-notify-wake"
+DSH_PLUGIN_NEW_ROW_ID = "muse-dispatch"
+DSH_PLUGIN_OLD_STATE_DIR = ".dsh-agent-notify"
+DSH_PLUGIN_NEW_STATE_DIR = ".dsh-muse-dispatch"
+
+_YAML_ITEM_KEY_RE = re.compile(r"^  ([A-Za-z_][A-Za-z0-9_-]*):(?:\s*(.*))?$")
+_YAML_FIRST_KEY_RE = re.compile(r"^- ([A-Za-z_][A-Za-z0-9_-]*):(?:\s*(.*))?$")
+
+
+def _yaml_scalar(raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    if value[0] == "'":
+        chars: list[str] = []
+        index = 1
+        while index < len(value):
+            ch = value[index]
+            if ch == "'":
+                if index + 1 < len(value) and value[index + 1] == "'":
+                    chars.append("'")
+                    index += 2
+                    continue
+                break
+            chars.append(ch)
+            index += 1
+        return "".join(chars)
+    if value[0] == '"':
+        chars = []
+        index = 1
+        while index < len(value):
+            ch = value[index]
+            if ch == "\\" and index + 1 < len(value):
+                nxt = value[index + 1]
+                chars.append(
+                    {"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\", "/": "/"}.get(nxt, nxt)
+                )
+                index += 2
+                continue
+            if ch == '"':
+                break
+            chars.append(ch)
+            index += 1
+        return "".join(chars)
+    match = re.search(r"\s+#", value)
+    if match:
+        value = value[: match.start()]
+    return value.strip()
+
+
+def _migrate_read_text(path: Path) -> tuple[str, bool, bool]:
+    raw = path.read_bytes()
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    if bom:
+        raw = raw[3:]
+    text = raw.decode("utf-8")
+    return text, bom, text.endswith("\n")
+
+
+def _migrate_encode_text(text: str, bom: bool) -> bytes:
+    data = text.encode("utf-8")
+    return (b"\xef\xbb\xbf" + data) if bom else data
+
+
+def _migrate_atomic_write_bytes(path: Path, data: bytes) -> None:
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _migrate_backup_file(path: Path, timestamp: str) -> Path:
+    backup = path.with_name(f"{path.name}.bak-{timestamp}")
+    counter = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.bak-{timestamp}-{counter}")
+        counter += 1
+    backup.write_bytes(path.read_bytes())
+    return backup
+
+
+def _migrate_link_spec(spec: Any) -> Any:
+    if not isinstance(spec, str) or not spec.startswith("link:"):
+        return spec
+    target = spec[len("link:") :]
+    if not target:
+        return spec
+    path = Path(target)
+    if path.name != DSH_PLUGIN_OLD_PACKAGE:
+        return spec
+    candidate = path.with_name(DSH_PLUGIN_NEW_PACKAGE)
+    try:
+        if not candidate.is_dir():
+            return spec
+    except OSError:
+        return spec
+    new_target = str(candidate) if "\\" in target else candidate.as_posix()
+    return "link:" + new_target
+
+
+def _plan_package_json_migration(original: Mapping[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    obj = json.loads(json.dumps(original))
+    changes: list[str] = []
+    deps = obj.get("dependencies")
+    if isinstance(deps, dict) and DSH_PLUGIN_OLD_PACKAGE in deps:
+        old_spec = deps[DSH_PLUGIN_OLD_PACKAGE]
+        new_spec = _migrate_link_spec(old_spec)
+        if DSH_PLUGIN_NEW_PACKAGE in deps:
+            existing = deps[DSH_PLUGIN_NEW_PACKAGE]
+            if existing not in (new_spec, old_spec):
+                raise ToolError(
+                    "package.json 同时存在 dsh-agent-notify 与 dsh-muse-dispatch 两个依赖且版本不同，请人工处理后再运行。"
+                )
+            del deps[DSH_PLUGIN_OLD_PACKAGE]
+            changes.append(
+                f"package.json: dependencies 中已有 {DSH_PLUGIN_NEW_PACKAGE}，移除旧的 {DSH_PLUGIN_OLD_PACKAGE} 条目"
+            )
+        else:
+            renamed: dict[str, Any] = {}
+            for key, value in deps.items():
+                if key == DSH_PLUGIN_OLD_PACKAGE:
+                    renamed[DSH_PLUGIN_NEW_PACKAGE] = new_spec
+                else:
+                    renamed[key] = value
+            obj["dependencies"] = renamed
+            changes.append(
+                f"package.json: dependencies.{DSH_PLUGIN_OLD_PACKAGE} → {DSH_PLUGIN_NEW_PACKAGE}（{old_spec} → {new_spec}）"
+            )
+    dsh = obj.get("dsh")
+    profile = dsh.get("profile") if isinstance(dsh, dict) else None
+    bundles = profile.get("bundles") if isinstance(profile, dict) else None
+    if isinstance(bundles, list) and DSH_PLUGIN_OLD_PACKAGE in bundles:
+        new_bundles: list[Any] = []
+        replaced = False
+        already_has_new = DSH_PLUGIN_NEW_PACKAGE in bundles
+        for item in bundles:
+            if item == DSH_PLUGIN_OLD_PACKAGE:
+                if already_has_new or replaced:
+                    continue
+                new_bundles.append(DSH_PLUGIN_NEW_PACKAGE)
+                replaced = True
+            else:
+                new_bundles.append(item)
+        profile["bundles"] = new_bundles
+        if already_has_new:
+            changes.append(
+                f"package.json: dsh.profile.bundles 中已有 {DSH_PLUGIN_NEW_PACKAGE}，移除旧的 {DSH_PLUGIN_OLD_PACKAGE}"
+            )
+        else:
+            changes.append(
+                f"package.json: dsh.profile.bundles 中 {DSH_PLUGIN_OLD_PACKAGE} → {DSH_PLUGIN_NEW_PACKAGE}"
+            )
+    return obj, changes
+
+
+def _yaml_top_level_spans(lines: list[str]) -> list[tuple[int, int]]:
+    for index, line in enumerate(lines):
+        if not line.strip() or line.startswith("#"):
+            continue
+        if line.startswith("\t"):
+            raise ToolError(f"cordis.patch.yml 第 {index + 1} 行以制表符缩进，无法安全解析。")
+        if line[0] not in (" ", "-"):
+            raise ToolError(f"cordis.patch.yml 第 {index + 1} 行不是预期的 YAML 列表结构。")
+        if line.startswith("-") and not re.match(r"^-(?:\s|$)", line):
+            raise ToolError(f"cordis.patch.yml 第 {index + 1} 行不是预期的 YAML 列表结构。")
+    starts = [i for i, line in enumerate(lines) if re.match(r"^-(?:\s|$)", line)]
+    return [
+        (start, starts[k + 1] if k + 1 < len(starts) else len(lines))
+        for k, start in enumerate(starts)
+    ]
+
+
+def _yaml_item_content_end(lines: list[str], start: int, end: int) -> int:
+    content_end = end
+    while content_end > start and (
+        not lines[content_end - 1].strip() or lines[content_end - 1].startswith("#")
+    ):
+        content_end -= 1
+    return content_end
+
+
+def _yaml_item_keys(lines: list[str], start: int, content_end: int) -> dict[str, int]:
+    keys: dict[str, int] = {}
+    for index in range(start + 1, content_end):
+        match = _YAML_ITEM_KEY_RE.match(lines[index])
+        if match:
+            keys[match.group(1)] = index
+    return keys
+
+
+def _yaml_config_span(lines: list[str], key_line: int, content_end: int) -> tuple[int, int]:
+    match = _YAML_ITEM_KEY_RE.match(lines[key_line])
+    raw = (match.group(2) or "").strip() if match else ""
+    if raw and not raw.startswith("#"):
+        return key_line, key_line + 1
+    end = content_end
+    for index in range(key_line + 1, content_end):
+        if _YAML_ITEM_KEY_RE.match(lines[index]):
+            end = index
+            break
+    while end > key_line + 1 and not lines[end - 1].strip():
+        end -= 1
+    return key_line, end
+
+
+def _yaml_config_data_dir(lines: list[str], config_span: tuple[int, int]) -> str:
+    start, end = config_span
+    for index in range(start + 1, end):
+        match = re.match(r"^    dataDir:\s*(.*)$", lines[index])
+        if match:
+            return _yaml_scalar(match.group(1))
+    inline = re.search(r"dataDir:\s*([^,}]+)", lines[start])
+    if inline:
+        return _yaml_scalar(inline.group(1))
+    return ""
+
+
+def _rewrite_yaml_identity_line(line: str, *, key: str, old_value: str, new_value: str) -> str | None:
+    pattern = re.compile(
+        rf"^(\s*(?:-\s+)?{re.escape(key)}:\s*)(['\"]?){re.escape(old_value)}\2(.*)$"
+    )
+    match = pattern.match(line)
+    if not match:
+        return None
+    quote = match.group(2)
+    return f"{match.group(1)}{quote}{new_value}{quote}{match.group(3)}"
+
+
+def _plan_patch_migration(lines: list[str]) -> tuple[list[str], list[str], str]:
+    spans = _yaml_top_level_spans(lines)
+    items: list[dict[str, Any]] = []
+    for start, span_end in spans:
+        content_end = _yaml_item_content_end(lines, start, span_end)
+        first = _YAML_FIRST_KEY_RE.match(lines[start])
+        if not first:
+            raise ToolError(f"cordis.patch.yml 第 {start + 1} 行不是可识别的条目。")
+        kind = first.group(1)
+        item: dict[str, Any] = {"kind": kind, "start": start, "end": content_end}
+        if kind == "id":
+            item["id"] = _yaml_scalar(first.group(2) or "")
+            keys = _yaml_item_keys(lines, start, content_end)
+            item["keys"] = keys
+            name_line = keys.get("name")
+            item["name"] = (
+                _yaml_scalar(_YAML_ITEM_KEY_RE.match(lines[name_line]).group(2) or "")
+                if name_line is not None
+                else None
+            )
+        elif kind != "insert":
+            block = "\n".join(lines[start:content_end])
+            if any(
+                token in block
+                for token in (
+                    DSH_PLUGIN_OLD_ROW_ID,
+                    DSH_PLUGIN_NEW_ROW_ID,
+                    DSH_PLUGIN_OLD_PACKAGE,
+                    DSH_PLUGIN_NEW_PACKAGE,
+                )
+            ):
+                raise ToolError(
+                    f"cordis.patch.yml 第 {start + 1} 行存在无法识别的条目且涉及插件 "
+                    f"{DSH_PLUGIN_OLD_PACKAGE}/{DSH_PLUGIN_NEW_PACKAGE}，请人工处理后再运行。"
+                )
+        items.append(item)
+    for item in items:
+        if item["kind"] != "insert":
+            continue
+        for index in range(item["start"], item["end"]):
+            match = re.match(r"^\s+- id:\s*(.+)$", lines[index])
+            if match and _yaml_scalar(match.group(1)) in (
+                DSH_PLUGIN_OLD_ROW_ID,
+                DSH_PLUGIN_NEW_ROW_ID,
+            ):
+                raise ToolError(
+                    f"cordis.patch.yml 第 {index + 1} 行的 insert 条目使用了插件行 id "
+                    f"{_yaml_scalar(match.group(1))}，会与插件包自带条目重复；"
+                    "请先人工删除该 insert 条目或改为覆盖条目后再运行。"
+                )
+    old_items = [it for it in items if it["kind"] == "id" and it["id"] == DSH_PLUGIN_OLD_ROW_ID]
+    new_items = [it for it in items if it["kind"] == "id" and it["id"] == DSH_PLUGIN_NEW_ROW_ID]
+    if len(old_items) > 1 or len(new_items) > 1:
+        raise ToolError("cordis.patch.yml 中插件覆盖条目出现重复，请人工检查后再运行。")
+    old = old_items[0] if old_items else None
+    new = new_items[0] if new_items else None
+    if old is not None and old["name"] != DSH_PLUGIN_OLD_PACKAGE:
+        raise ToolError(
+            f"cordis.patch.yml 第 {old['start'] + 1} 行的 id 为 {DSH_PLUGIN_OLD_ROW_ID}，"
+            f"但 name 不是 {DSH_PLUGIN_OLD_PACKAGE}，请人工确认后再运行。"
+        )
+    if new is not None and new["name"] != DSH_PLUGIN_NEW_PACKAGE:
+        raise ToolError(
+            f"cordis.patch.yml 第 {new['start'] + 1} 行的 id 为 {DSH_PLUGIN_NEW_ROW_ID}，"
+            f"但 name 不是 {DSH_PLUGIN_NEW_PACKAGE}，请人工确认后再运行。"
+        )
+    changes: list[str] = []
+    data_dir = ""
+    if new is not None and new["keys"].get("config") is not None:
+        data_dir = _yaml_config_data_dir(
+            lines, _yaml_config_span(lines, new["keys"]["config"], new["end"])
+        )
+    if old is None:
+        return list(lines), changes, data_dir
+    if old["keys"].get("config") is None:
+        raise ToolError(
+            f"cordis.patch.yml 第 {old['start'] + 1} 行的旧覆盖条目缺少 config，无法安全迁移。"
+        )
+    old_config = _yaml_config_span(lines, old["keys"]["config"], old["end"])
+    data_dir = _yaml_config_data_dir(lines, old_config)
+    if new is None:
+        rewritten_id = _rewrite_yaml_identity_line(
+            lines[old["start"]],
+            key="id",
+            old_value=DSH_PLUGIN_OLD_ROW_ID,
+            new_value=DSH_PLUGIN_NEW_ROW_ID,
+        )
+        name_line = old["keys"].get("name")
+        rewritten_name = (
+            _rewrite_yaml_identity_line(
+                lines[name_line],
+                key="name",
+                old_value=DSH_PLUGIN_OLD_PACKAGE,
+                new_value=DSH_PLUGIN_NEW_PACKAGE,
+            )
+            if name_line is not None
+            else None
+        )
+        if rewritten_id is None or rewritten_name is None:
+            raise ToolError(
+                f"cordis.patch.yml 第 {old['start'] + 1} 行的覆盖条目格式无法安全改写，请人工处理。"
+            )
+        new_lines = list(lines)
+        new_lines[old["start"]] = rewritten_id
+        new_lines[name_line] = rewritten_name
+        changes.append(
+            f"cordis.patch.yml: 第 {old['start'] + 1} 行覆盖条目 id: {DSH_PLUGIN_OLD_ROW_ID} → {DSH_PLUGIN_NEW_ROW_ID}"
+        )
+        changes.append(
+            f"cordis.patch.yml: 第 {name_line + 1} 行覆盖条目 name: {DSH_PLUGIN_OLD_PACKAGE} → {DSH_PLUGIN_NEW_PACKAGE}（config 原样保留）"
+        )
+        return new_lines, changes, data_dir
+    extra_keys = set(old["keys"]) - {"id", "name", "config"}
+    if extra_keys:
+        raise ToolError(
+            f"cordis.patch.yml 第 {old['start'] + 1} 行的旧覆盖条目含有未知键 "
+            f"{', '.join(sorted(extra_keys))}，无法安全合并，请人工处理。"
+        )
+    new_config_key = new["keys"].get("config")
+    new_item = list(lines[new["start"] : new["end"]])
+    if new_config_key is not None:
+        new_config = _yaml_config_span(lines, new_config_key, new["end"])
+        rel_start = new_config[0] - new["start"]
+        rel_end = new_config[1] - new["start"]
+        merged_item = new_item[:rel_start] + lines[old_config[0] : old_config[1]] + new_item[rel_end:]
+    else:
+        merged_item = new_item + lines[old_config[0] : old_config[1]]
+    composed: list[str] = []
+    index = 0
+    total = len(lines)
+    while index < total:
+        if index == old["start"]:
+            index = old["end"]
+            continue
+        if index == new["start"]:
+            composed.extend(merged_item)
+            index = new["end"]
+            continue
+        composed.append(lines[index])
+        index += 1
+    changes.append(
+        f"cordis.patch.yml: 合并旧覆盖条目（第 {old['start'] + 1} 行 {DSH_PLUGIN_OLD_ROW_ID}）到新条目"
+        f"（第 {new['start'] + 1} 行 {DSH_PLUGIN_NEW_ROW_ID}）：以旧 config 为准，删除旧条目，不产生重复行"
+    )
+    return composed, changes, data_dir
+
+
+def run_migrate_dsh_plugin(
+    *,
+    profile: str | None = None,
+    dsh_home: str | None = None,
+    apply: bool = False,
+) -> tuple[int, str]:
+    profile_name = profile or os.environ.get("DSH_PROFILE") or "desktop"
+    home = (
+        Path(dsh_home).expanduser()
+        if dsh_home
+        else Path(os.environ.get("DSH_HOME") or (Path.home() / ".dsh")).expanduser()
+    )
+    profile_dir = home / "profiles" / profile_name
+    package_path = profile_dir / "package.json"
+    patch_path = profile_dir / "cordis.patch.yml"
+    if not package_path.is_file() and not patch_path.is_file():
+        raise ToolError(f"未找到 DSH profile：{profile_dir}（缺少 package.json 与 cordis.patch.yml）。")
+    home_patch = home / "cordis.patch.yml"
+    if home_patch.is_file():
+        home_text = home_patch.read_text(encoding="utf-8", errors="replace")
+        if any(
+            token in home_text
+            for token in (
+                DSH_PLUGIN_OLD_ROW_ID,
+                DSH_PLUGIN_NEW_ROW_ID,
+                DSH_PLUGIN_OLD_PACKAGE,
+                DSH_PLUGIN_NEW_PACKAGE,
+            )
+        ):
+            raise ToolError(
+                f"检测到 home patch {home_patch} 提及插件 {DSH_PLUGIN_OLD_PACKAGE}/{DSH_PLUGIN_NEW_PACKAGE}；"
+                "请先人工处理（合并或删除其中的覆盖）后再运行本命令。"
+            )
+    changes: list[str] = []
+    package_new_text: str | None = None
+    patch_new_text: str | None = None
+    package_bom = False
+    patch_bom = False
+    data_dir = ""
+    if package_path.is_file():
+        package_text, package_bom, package_trailing = _migrate_read_text(package_path)
+        try:
+            package_obj = json.loads(package_text)
+        except json.JSONDecodeError as exc:
+            raise ToolError(
+                f"无法解析 {package_path}：{exc.msg}（第 {exc.lineno} 行）。"
+            ) from None
+        if not isinstance(package_obj, dict):
+            raise ToolError(f"{package_path} 顶层不是 JSON 对象。")
+        migrated_obj, package_changes = _plan_package_json_migration(package_obj)
+        if package_changes:
+            changes.extend(package_changes)
+            newline = "\r\n" if "\r\n" in package_text else "\n"
+            dumped = json.dumps(migrated_obj, ensure_ascii=False, indent=2)
+            if newline != "\n":
+                dumped = dumped.replace("\n", newline)
+            if package_trailing:
+                dumped += newline
+            package_new_text = dumped
+    if patch_path.is_file():
+        patch_text, patch_bom, patch_trailing = _migrate_read_text(patch_path)
+        patch_newline = "\r\n" if "\r\n" in patch_text else "\n"
+        patch_lines = patch_text.splitlines()
+        new_lines, patch_changes, data_dir = _plan_patch_migration(patch_lines)
+        if patch_changes:
+            changes.extend(patch_changes)
+            rebuilt = patch_newline.join(new_lines)
+            if patch_trailing:
+                rebuilt += patch_newline
+            patch_new_text = rebuilt
+    wake_action = "none"
+    wake_message = ""
+    wake_source: Path | None = None
+    wake_target: Path | None = None
+    if data_dir:
+        if os.path.isabs(data_dir):
+            source = Path(data_dir) / DSH_PLUGIN_OLD_STATE_DIR / "wake-state.json"
+            target = Path(data_dir) / DSH_PLUGIN_NEW_STATE_DIR / "wake-state.json"
+            if source.is_file():
+                if target.exists():
+                    try:
+                        same = target.is_file() and target.read_bytes() == source.read_bytes()
+                    except OSError:
+                        same = False
+                    if same:
+                        wake_action = "none"
+                    else:
+                        wake_action = "skip"
+                        wake_message = (
+                            f"wake-state：新状态文件已存在且内容不同，跳过复制（旧文件保留）：{target}"
+                        )
+                else:
+                    wake_action = "copy"
+                    wake_source = source
+                    wake_target = target
+                    wake_message = f"wake-state：复制 {source} → {target}（旧文件保留作备份）"
+    lines_out = [
+        "Agent Notify DSH 插件迁移：dsh-agent-notify → dsh-muse-dispatch",
+        f"DSH home：{home}",
+        f"Profile：{profile_name}（{profile_dir}）",
+    ]
+    if not changes and wake_action == "none":
+        if wake_message:
+            lines_out.append(wake_message)
+        lines_out.append("没有需要迁移的改动（已是最新状态）。")
+        return 0, "\n".join(lines_out)
+    lines_out.append(
+        "模式：写入（--apply）" if apply else "模式：预演（dry-run，不写入任何文件；加 --apply 才会写入）"
+    )
+    lines_out.extend(f" - {change}" for change in changes)
+    if wake_message:
+        lines_out.append(f" - {wake_message}")
+    if apply:
+        timestamp = dt.datetime.now().strftime("%Y%m%d-%H%M%S")
+        if package_new_text is not None:
+            backup = _migrate_backup_file(package_path, timestamp)
+            lines_out.append(f"已备份：{backup}")
+            _migrate_atomic_write_bytes(
+                package_path, _migrate_encode_text(package_new_text, package_bom)
+            )
+            lines_out.append(f"已写入：{package_path}")
+        if patch_new_text is not None:
+            backup = _migrate_backup_file(patch_path, timestamp)
+            lines_out.append(f"已备份：{backup}")
+            _migrate_atomic_write_bytes(
+                patch_path, _migrate_encode_text(patch_new_text, patch_bom)
+            )
+            lines_out.append(f"已写入：{patch_path}")
+        if wake_action == "copy" and wake_source is not None and wake_target is not None:
+            if wake_target.exists():
+                lines_out.append(f"已跳过复制：{wake_target} 已存在")
+            else:
+                wake_target.parent.mkdir(parents=True, exist_ok=True)
+                _migrate_atomic_write_bytes(wake_target, wake_source.read_bytes())
+                lines_out.append(f"已复制：{wake_source} → {wake_target}（旧文件保留作备份）")
+        lines_out.append(
+            "完成。请重启或刷新 DSH，然后打开「Muse派活」设置页确认旧映射仍然存在。"
+        )
+    return 0, "\n".join(lines_out)
+
+
 def build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="agent_notify.py",
@@ -3097,6 +3628,25 @@ def build_cli_parser() -> argparse.ArgumentParser:
         "test-mail",
         help="发送一封真实的测试邮件（不写状态、日志与限流记录）",
     )
+    migrate = sub.add_parser(
+        "migrate-dsh-plugin",
+        help="把 DSH profile 从 dsh-agent-notify 迁移到 dsh-muse-dispatch（默认预演，加 --apply 才写入）",
+    )
+    migrate.add_argument(
+        "--profile",
+        default=None,
+        help="DSH profile 名称（默认 $DSH_PROFILE，否则 desktop）",
+    )
+    migrate.add_argument(
+        "--dsh-home",
+        default=None,
+        help="DSH home 目录（默认 $DSH_HOME，否则 ~/.dsh）",
+    )
+    migrate.add_argument(
+        "--apply",
+        action="store_true",
+        help="真正写入迁移结果（默认只预演、不写任何文件）",
+    )
     return parser
 
 
@@ -3143,6 +3693,13 @@ def _dispatch_cli(args: argparse.Namespace) -> tuple[int, str]:
 
     if command == "test-mail":
         return 0, execute_test_mail()
+
+    if command == "migrate-dsh-plugin":
+        return run_migrate_dsh_plugin(
+            profile=args.profile,
+            dsh_home=args.dsh_home,
+            apply=args.apply,
+        )
 
     if command == "notify":
         notify_arguments: dict[str, Any] = {

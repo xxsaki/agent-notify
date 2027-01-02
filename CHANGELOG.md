@@ -2,6 +2,21 @@
 
 本项目采用语义化版本号。以下记录从 0.1.0 开始。
 
+## [0.7.0] - 2027-01-02
+
+### 变更
+
+- 伴随插件改名为 `dsh-muse-dispatch`（显示名「Muse派活 / Muse Dispatch」，英文显示名 Muse Dispatch），定位为专供 Muse 派活给 DSH 使用的插件：Muse 通过专属邮箱接收通知并派发指令，DSH 在本机执行；它不替代核心 Agent Notify，也不需要其他 MCP 客户端安装。旧目录 `dsh-agent-notify/` 改名为 `dsh-muse-dispatch/`，不保留兼容垫片。
+- 插件配置行 id 从 `agent-notify-wake` 改为 `muse-dispatch`；客户端 id 与 slot key、本地路由（`/muse-dispatch/projects`、`/muse-dispatch/email`、`/muse-dispatch/email/test`）、运行时状态目录（`<dataDir>/.dsh-muse-dispatch/wake-state.json`）、日志前缀与测试文件（`tests/dsh_muse_dispatch.test.mjs`）同步改名；核心与插件版本统一为 `0.7.0`。唤醒行为、邮件设置行为与核心 MCP 工具参数不变。
+- 核心新增 `migrate-dsh-plugin` 子命令（默认只预演，加 `--apply` 才写入；写入前自动备份为 `*.bak-<时间戳>`，原子替换、保留 CRLF/BOM、幂等）：把 profile `package.json` 的 `dependencies.dsh-agent-notify` 改名为 `dsh-muse-dispatch`（`link:` 目标指向旧目录名且新目录存在时同步改指向）、`dsh.profile.bundles` 中的旧包名改为新包名；把 `cordis.patch.yml` 中旧覆盖条目 `- id: agent-notify-wake` / `name: 'dsh-agent-notify'` 改为 `- id: muse-dispatch` / `name: 'dsh-muse-dispatch'`，`config` 整块原样保留；若新插件已写入默认覆盖条目 `- id: muse-dispatch`，以旧 `config` 为准合并到该条目并删除旧条目，不产生重复行；`insert` 列表含插件行 id、home patch 提及插件标识、同名依赖版本冲突时中止并提示人工处理。迁移不读取也不修改真实 `config.json`，输出不含会话 id。
+- 迁移命令在 `--apply` 时把旧运行时状态 `<dataDir>/.dsh-agent-notify/wake-state.json` 复制到 `<dataDir>/.dsh-muse-dispatch/wake-state.json` 并保留旧文件作备份；新路径已存在且内容不同则跳过并提示。
+- Python 测试从 173 项增至 187 项（新增 `migrate-dsh-plugin` 的 package/patch 迁移、合并去重、冲突中止、dry-run/apply/幂等、CRLF/BOM、wake-state 复制与 CLI 默认值等）；Node 测试 46 项通过（manifest 断言改为不得残留旧包名/旧行 id/旧路由前缀）。
+- `README.md`、`README.en.md`、插件 `README.md` 同步改名、升级步骤、路由、状态目录与测试数；插件 `README.md` 补充改名与迁移说明。
+
+### 隔离验收
+
+- 在临时 DSH home 与临时 profile 中模拟旧版 profile（依赖 `link:` 旧目录、bundles 含旧包名、`cordis.patch.yml` 含旧覆盖条目与项目映射、旧 `.dsh-agent-notify/wake-state.json`）：预演不写文件不新增备份；`--apply` 后依赖键与链接路径、bundle、覆盖条目 id/name 均改为新名，`config` 与映射原样保留，旧条目备份为 `*.bak-<时间戳>`，旧状态复制到 `.dsh-muse-dispatch/wake-state.json` 且旧文件保留；再次运行报告“没有需要迁移的改动”且不新增备份；含旧行 id 的 `insert` 条目、home patch 冲突、同名依赖版本冲突均中止提示。全程未读取真实 `config.json`、未改动真实 profile 与映射。真实 profile 的迁移按 README 步骤另行执行。
+
 ## [0.6.0] - 2027-01-02
 
 ### 变更

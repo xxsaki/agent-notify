@@ -1,14 +1,14 @@
 window.__ModuleLoader__.load({
-  id: 'dsh-agent-notify',
+  id: 'dsh-muse-dispatch',
   factory(require) {
     const React = require('react')
     const h = React.createElement
     const { useState, useEffect, useSyncExternalStore } = React
 
-    const ROW_ID = 'agent-notify-wake'
-    const ROUTE = '/agent-notify/projects'
-    const EMAIL_ROUTE = '/agent-notify/email'
-    const EMAIL_TEST_ROUTE = '/agent-notify/email/test'
+    const ROW_ID = 'muse-dispatch'
+    const ROUTE = '/muse-dispatch/projects'
+    const EMAIL_ROUTE = '/muse-dispatch/email'
+    const EMAIL_TEST_ROUTE = '/muse-dispatch/email/test'
     const PROJECT_RE = /^[a-z0-9](?:[a-z0-9_-]{0,62}[a-z0-9])?$/
     const EMAIL_RE = /^[^@\s]+@[^@\s]+$/
 
@@ -364,8 +364,8 @@ window.__ModuleLoader__.load({
       const duplicateOf = (entry) => entries.find((other) => other.project !== entry.project && other.sessionId === entry.sessionId)
 
       return h('div', { style: styles.box },
-        h('h3', { style: styles.title }, 'Agent Notify 会话唤醒'),
-        h('div', { style: styles.hint }, '配置项目与会话的对应关系。唤醒只对已登记的 Agent Notify 项目和空闲会话生效；一个会话只能映射一个项目。'),
+        h('h3', { style: styles.title }, 'Muse派活'),
+        h('div', { style: styles.hint }, '配置项目与会话的对应关系。Muse派活只对已登记的 Agent Notify 项目和空闲会话生效；一个会话只能映射一个项目。'),
 
         !ready
           ? h('div', { style: styles.warn }, snap && snap.status === 'loading' ? '正在读取配置…' : '配置暂不可用，请稍后重试。')
@@ -517,7 +517,7 @@ window.__ModuleLoader__.load({
       apply(ctx) {
         ctx.slots.inject('plugins.row.config', () => ctx.slots.register({
           name: 'plugins.row.config',
-          key: 'dsh-agent-notify#agent-notify-wake',
+          key: 'dsh-muse-dispatch#muse-dispatch',
           order: 5,
         }, (props) => h(Page, { ...props, clientCtx: ctx })))
       },

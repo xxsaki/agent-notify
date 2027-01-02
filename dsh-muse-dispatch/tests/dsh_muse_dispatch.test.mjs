@@ -653,8 +653,8 @@ test('apply registers one effect only for a valid active configuration and clean
 
 test('package manifest exports localized metadata, the icon, the patch, and the client entry', () => {
   const pkg = JSON.parse(fs.readFileSync(path.join(PACKAGE_DIR, 'package.json'), 'utf8'));
-  assert.equal(pkg.name, 'dsh-agent-notify');
-  assert.equal(pkg.version, '0.5.0');
+  assert.equal(pkg.name, 'dsh-muse-dispatch');
+  assert.equal(pkg.version, '0.7.0');
   assert.equal(pkg.private, true);
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.exports['.'], './index.js');
@@ -681,13 +681,14 @@ test('package manifest exports localized metadata, the icon, the patch, and the 
     assert.equal(typeof meta.description, 'string');
     assert.ok(meta.title.length > 0);
     assert.ok(meta.description.length > 0);
+    assert.equal(meta.title, locale === 'zh' ? 'Muse派活' : 'Muse Dispatch');
   }
   const icon = fs.readFileSync(path.join(PACKAGE_DIR, 'icon.svg'));
   assert.ok(icon.length > 0 && icon.length <= 256 * 1024);
   assert.match(icon.toString('utf8'), /^<svg[\s>]/);
   const patch = fs.readFileSync(path.join(PACKAGE_DIR, 'cordis.patch.yml'), 'utf8');
-  assert.ok(patch.includes('id: agent-notify-wake'));
-  assert.ok(patch.includes("name: 'dsh-agent-notify'"));
+  assert.ok(patch.includes('id: muse-dispatch'));
+  assert.ok(patch.includes("name: 'dsh-muse-dispatch'"));
   assert.ok(patch.includes('enabled: false'));
   assert.ok(patch.includes('paused: false'));
   const source = fs.readFileSync(path.join(PACKAGE_DIR, 'index.js'), 'utf8');
@@ -695,11 +696,24 @@ test('package manifest exports localized metadata, the icon, the patch, and the 
   assert.ok(source.includes('loader/volatile-update'));
   const client = fs.readFileSync(path.join(PACKAGE_DIR, 'client.js'), 'utf8');
   assert.ok(client.includes("type: 'password'"));
-  assert.ok(client.includes("id: 'dsh-agent-notify'"));
-  assert.ok(client.includes("key: 'dsh-agent-notify#agent-notify-wake'"));
-  assert.ok(client.includes("ROW_ID = 'agent-notify-wake'"));
-  assert.ok(client.includes("ROUTE = '/agent-notify/projects'"));
+  assert.ok(client.includes("id: 'dsh-muse-dispatch'"));
+  assert.ok(client.includes("key: 'dsh-muse-dispatch#muse-dispatch'"));
+  assert.ok(client.includes("ROW_ID = 'muse-dispatch'"));
+  assert.ok(client.includes("ROUTE = '/muse-dispatch/projects'"));
+  assert.ok(client.includes("EMAIL_ROUTE = '/muse-dispatch/email'"));
+  assert.ok(client.includes("EMAIL_TEST_ROUTE = '/muse-dispatch/email/test'"));
   assert.equal(client.includes('探针'), false);
+  // 旧标识不得残留在运行时代码、清单或语言包里。
+  for (const file of ['index.js', 'client.js', 'package.json', 'cordis.patch.yml', 'locale/zh.json', 'locale/en.json']) {
+    const text = fs.readFileSync(path.join(PACKAGE_DIR, file), 'utf8');
+    assert.equal(text.includes('dsh-agent-notify'), false, `${file} must not contain the old package name`);
+    assert.equal(text.includes('agent-notify-wake'), false, `${file} must not contain the old row id`);
+    assert.equal(text.includes('/agent-notify/'), false, `${file} must not contain the old route prefix`);
+  }
+  assert.ok(source.includes("export const name = 'dsh-muse-dispatch'"));
+  assert.ok(source.includes("WAKE_STATE_DIR = '.dsh-muse-dispatch'"));
+  assert.ok(source.includes("EMAIL_ROUTE = '/muse-dispatch/email'"));
+  assert.ok(source.includes("EMAIL_TEST_ROUTE = '/muse-dispatch/email/test'"));
 });
 
 test('validateConfig is strict about the whole configuration', () => {
@@ -814,10 +828,10 @@ test('apply registers a read-only route that reflects the live data directory', 
   apply(ctx, config);
 
   assert.equal(registered.length, 3);
-  const projectsRoute = registered.find((route) => route.path === '/agent-notify/projects');
+  const projectsRoute = registered.find((route) => route.path === '/muse-dispatch/projects');
   assert.ok(projectsRoute, 'projects route registered');
   assert.equal(projectsRoute.kind, 'exact');
-  assert.equal(projectsRoute.path, '/agent-notify/projects');
+  assert.equal(projectsRoute.path, '/muse-dispatch/projects');
   const first = await projectsRoute.resource();
   assert.equal(first.status, 200);
   assert.equal(first.headers.get('cache-control'), 'no-store');
@@ -1193,7 +1207,7 @@ test('a failed wake-state write aborts the attempt before steering and leaves no
 test('wake state is validated strictly and written atomically', (t) => {
   const { dataDir } = makeTemp(t);
   const file = wakeStatePath(dataDir);
-  assert.equal(file, path.join(dataDir, '.dsh-agent-notify', 'wake-state.json'));
+  assert.equal(file, path.join(dataDir, '.dsh-muse-dispatch', 'wake-state.json'));
   assert.deepEqual(readWakeState(dataDir), { ok: true, state: { version: 1, projects: {} } });
 
   writeWakeState(dataDir, {
@@ -1904,7 +1918,7 @@ test('apply registers the email routes behind authentication', () => {
   assert.equal(testRoute.kind, 'exact');
   assert.equal(testRoute.auth, 'required');
   assert.equal(typeof testRoute.handler, 'function');
-  const projects = routes.find((route) => route.path === '/agent-notify/projects');
+  const projects = routes.find((route) => route.path === '/muse-dispatch/projects');
   assert.ok(projects);
   assert.equal('auth' in projects, false);
 });
